@@ -70,6 +70,31 @@ pub enum Error {
     /// scheme, and so not a substitute.
     #[error("the linked libchdb does not export chdb_version(); it predates chdb-core v26.7.0")]
     EngineVersionUnavailable,
+    /// The linked library cannot register scalar functions.
+    ///
+    /// `chdb_create_scalar_function` and `chdb_drop_scalar_function` arrived
+    /// in chdb-core v26.11.2-rc.3. The build reads them from the header, so
+    /// against an older library the crate still builds and everything else
+    /// works, and the scalar function calls report this instead.
+    #[error(
+        "this libchdb lacks the scalar function ABI (chdb_create_scalar_function); \
+         it needs chdb-core v26.11.2-rc.3 or later"
+    )]
+    ScalarFunctionsUnavailable,
+    /// A chDB call was made from inside a scalar function.
+    ///
+    /// chDB runs a scalar function on its own threads, inside the query that
+    /// calls it, and drops the function's state on any thread, possibly
+    /// inside another chDB call. Neither may call back into chDB: a query on
+    /// the connection running the outer query waits for it, and it waits for
+    /// the function. The engine cannot report that — it stops — so on such a
+    /// thread this crate refuses to connect, run a statement, register or drop
+    /// anything, or shut down. `call` names the C function that was refused.
+    #[error("{call} was called from inside a scalar function, which must not call back into chDB")]
+    CalledFromScalarFunction {
+        /// The chDB C function that was refused.
+        call: &'static str,
+    },
     /// A durable-object operation failed.
     ///
     /// Carries the durable error whole, so its

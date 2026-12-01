@@ -78,6 +78,10 @@ required-features = ["arrow"]
 [[example]]
 name = "16_runtime"
 
+[[example]]
+name = "17_scalar_function"
+required-features = ["arrow"]
+
 [[test]]
 name = "arrow_insert"
 required-features = ["arrow"]
@@ -96,6 +100,10 @@ required-features = ["arrow"]
 
 [[test]]
 name = "arrow_registration"
+required-features = ["arrow"]
+
+[[test]]
+name = "scalar_function"
 required-features = ["arrow"]
 
 # Its own runner: each case has to be its own process so that the exit code, the

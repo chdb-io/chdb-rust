@@ -85,6 +85,7 @@ impl Connection {
     /// Returns [`Error::ConnectionFailed`] if the
     /// connection cannot be established.
     pub fn open(args: &[&str]) -> Result<Self> {
+        crate::callback::refuse_inside("chdb_connect")?;
         crate::version::verify_loaded_engine()?;
         // A post-shutdown connect fails inside the engine as a null connection
         // and nothing else, so it is caught here where the reason is known.
@@ -188,6 +189,7 @@ impl Connection {
     /// - The query references non-existent tables or columns
     /// - The query execution fails for any other reason
     pub fn query(&self, sql: &str, format: OutputFormat) -> Result<QueryResult> {
+        crate::callback::refuse_inside("chdb_query_n")?;
         let conn = unsafe { *self.inner };
         let format = format.as_str();
 
@@ -378,6 +380,7 @@ impl Connection {
     ) -> Result<crate::arrow_query_stream::ArrowReader> {
         use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 
+        crate::callback::refuse_inside("chdb_query_arrow_n")?;
         let conn = unsafe { *self.inner };
         let c_opts = opts.map(|o| o.to_c());
         let opts_ptr = c_opts.as_ref().map_or(std::ptr::null(), |o| {
@@ -506,6 +509,7 @@ impl Connection {
         format: OutputFormat,
         params: impl Into<QueryParams>,
     ) -> Result<QueryResult> {
+        crate::callback::refuse_inside("chdb_query_with_params_n")?;
         let format = format.as_str();
         let encoded = EncodedParams::encode(params)?;
 
@@ -632,6 +636,7 @@ impl Connection {
         table_name: &str,
         arrow_stream: &ArrowStream,
     ) -> Result<()> {
+        crate::callback::refuse_inside("chdb_arrow_scan")?;
         let table_name_cstr = CString::new(table_name)?;
         let conn = unsafe { *self.inner };
 
@@ -697,6 +702,7 @@ impl Connection {
         arrow_schema: &ArrowSchema,
         arrow_array: &ArrowArray,
     ) -> Result<()> {
+        crate::callback::refuse_inside("chdb_arrow_array_scan")?;
         let table_name_cstr = CString::new(table_name)?;
         let conn = unsafe { *self.inner };
 
@@ -759,6 +765,7 @@ impl Connection {
     /// - The table was not previously registered
     /// - Unregistration fails for any other reason
     pub fn unregister_arrow_table(&self, table_name: &str) -> Result<()> {
+        crate::callback::refuse_inside("chdb_arrow_unregister_table")?;
         let table_name_cstr = CString::new(table_name)?;
         let conn = unsafe { *self.inner };
 
@@ -786,6 +793,7 @@ impl Connection {
         arrow_array: &ArrowArray,
         options: &InsertOptions,
     ) -> Result<()> {
+        crate::callback::refuse_inside("chdb_insert_arrow_array")?;
         let dest_cstr = CString::new(dest_table)?;
         let conn = unsafe { *self.inner };
         let result_ptr = with_insert_options(options, |options_ptr| unsafe {
@@ -811,6 +819,7 @@ impl Connection {
         arrow_stream: &ArrowStream,
         options: &InsertOptions,
     ) -> Result<()> {
+        crate::callback::refuse_inside("chdb_insert_arrow_stream")?;
         let dest_cstr = CString::new(dest_table)?;
         let conn = unsafe { *self.inner };
         let result_ptr = with_insert_options(options, |options_ptr| unsafe {

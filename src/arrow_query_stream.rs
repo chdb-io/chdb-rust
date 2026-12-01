@@ -143,6 +143,7 @@ impl<'a> ArrowQueryStream<'a> {
         sql: &str,
         opts: Option<&ArrowOptions>,
     ) -> Result<*mut bindings::chdb_result> {
+        crate::callback::refuse_inside("chdb_stream_query_arrow_n")?;
         // chdb_stream_query_arrow_n takes pointer + length for the query text,
         // so it does not have to be NUL-terminated. The C struct must outlive
         // the call, so it is materialized here rather than in a temporary
@@ -200,6 +201,7 @@ impl<'a> ArrowQueryStream<'a> {
         params: impl Into<QueryParams>,
         opts: Option<&ArrowOptions>,
     ) -> Result<*mut bindings::chdb_result> {
+        crate::callback::refuse_inside("chdb_stream_query_arrow_with_params_n")?;
         let encoded = EncodedParams::encode(params)?;
         // Materialized into a named local so the pointer handed to C outlives the call.
         let c_opts = opts.map(|o| o.to_c());

@@ -115,6 +115,7 @@ static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 /// # Ok::<(), chdb_rust::error::Error>(())
 /// ```
 pub fn shutdown() -> Result<()> {
+    crate::callback::refuse_inside("chdb_shutdown")?;
     if SHUT_DOWN.load(Ordering::SeqCst) {
         return Ok(());
     }

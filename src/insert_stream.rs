@@ -75,6 +75,7 @@ pub const DEFAULT_WRITE_BUFFER: usize = 64 * 1024;
 
 impl<'a> InsertStream<'a> {
     pub(crate) fn start(conn: &'a mut Connection, sql: &str, format: InputFormat) -> Result<Self> {
+        crate::callback::refuse_inside("chdb_stream_insert_n")?;
         let handle = {
             let format = format.as_str();
             // Wraps chdb_stream_insert_n. The handle is never null; an init
@@ -110,6 +111,7 @@ impl<'a> InsertStream<'a> {
         format: InputFormat,
         params: impl Into<QueryParams>,
     ) -> Result<Self> {
+        crate::callback::refuse_inside("chdb_stream_insert_with_params_n")?;
         let format = format.as_str();
         let encoded = EncodedParams::encode(params)?;
 

@@ -31,6 +31,7 @@
 //! - **Arrow input and bulk insert** (feature `arrow`, on by default): [`connection::Connection::register_arrow_reader`] creates a scoped SQL source; [`insert_record_batch_direct`] and [`insert_record_batch_reader`] write Arrow data. Use [`chdb_rust::arrow`](arrow) types so your Arrow version matches the crate.
 //! - **Arrow batch streaming** (with the `arrow` feature): Stream query results as `RecordBatch` values via the Arrow C Data Interface
 //! - **One-shot Arrow export** (with the `arrow` feature): take a whole result as one Arrow stream via [`connection::Connection::query_arrow`], with [`arrow_options::ArrowOptions`] controlling the type mapping on both the one-shot and streaming paths
+//! - **Scalar functions** (with the `arrow` feature, [`scalar_function`]): call Rust from SQL, per row with [`scalar_function::Value`]s or per batch through [`scalar_function::VArrowScalar`], the duckdb-rs shape; needs chdb-core v26.11.2-rc.3 or newer
 //! - **Thread-safe**: Connections and results can be safely sent between threads
 //! - **Version accessors** ([`version`]): which chdb-core release is linked, where it came from, and which ClickHouse it carries
 //! - **Backup, restore and statement analysis** (admin module): the chdb-core management ABI, on any engine that exports it
@@ -82,6 +83,7 @@ pub use arrow_stream::ArrowRegistration;
 mod bindings {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
+mod callback;
 pub mod connection;
 // The `durable` feature needs the chdb-core management ABI, and a library that
 // does not export it cannot serve a durable object at all. Saying so at compile
@@ -104,6 +106,8 @@ pub mod query_result;
 pub mod query_stream;
 pub(crate) mod registry;
 pub mod runtime;
+#[cfg(feature = "arrow")]
+pub mod scalar_function;
 pub mod session;
 pub mod version;
 

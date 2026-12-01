@@ -117,6 +117,7 @@ impl<'a> QueryStream<'a> {
         sql: &str,
         format: OutputFormat,
     ) -> Result<*mut bindings::chdb_result> {
+        crate::callback::refuse_inside("chdb_stream_query_n")?;
         let format = format.as_str();
         // chdb_stream_query_n takes pointer + length for both strings, so
         // neither has to be NUL-terminated. It returns an owned streaming
@@ -162,6 +163,7 @@ impl<'a> QueryStream<'a> {
         format: OutputFormat,
         params: impl Into<QueryParams>,
     ) -> Result<*mut bindings::chdb_result> {
+        crate::callback::refuse_inside("chdb_stream_query_with_params_n")?;
         let format = format.as_str();
         let encoded = EncodedParams::encode(params)?;
 

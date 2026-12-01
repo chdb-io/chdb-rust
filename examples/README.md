@@ -23,6 +23,7 @@ cargo run --example 13_query_with_params
 cargo run --example 14_insert_stream
 cargo run --example 15_arrow_query
 cargo run --example 16_runtime
+cargo run --example 17_scalar_function
 ```
 
 ## Example Files
@@ -43,6 +44,7 @@ cargo run --example 16_runtime
 14. **14_insert_stream.rs** - Streaming INSERT: push rows in chunks via `std::io::Write`
 15. **15_arrow_query.rs** - One-shot Arrow export and `ArrowOptions` type mapping (requires `--features arrow`)
 16. **16_runtime.rs** - Process lifecycle: decline signal handlers, reset them, and shut the engine down
+17. **17_scalar_function.rs** - Scalar functions written in Rust and called from SQL, per row and per Arrow batch (requires `--features arrow`)
 
 ## Prerequisites
 
