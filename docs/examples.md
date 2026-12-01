@@ -27,7 +27,7 @@ First, add `chdb-rust` to your `Cargo.toml`:
 chdb-rust = "2.2"
 ```
 
-By default, the build downloads the matching `chdb-core v26.11.1` library and header. See the main README if you prefer to provide a matching `libchdb` yourself.
+By default, the build downloads the matching `chdb-core v26.11.2-rc.3` library and header. See the main README if you prefer to provide a matching `libchdb` yourself.
 
 ## Stateless Queries
 

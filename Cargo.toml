@@ -139,13 +139,16 @@ required-features = ["arrow"]
 # .github/scripts/check-engine-pin.sh keeps it in step with build.rs and
 # update_libchdb.sh, which are what actually fetch the engine.
 #
-# v2.2.1 uses the stable v26.11.1 engine, including its native Arrow APIs.
-# Backup, restore and statement analysis require v26.7.2-rc.2 or newer.
-engine = "v26.11.1"
+# Release gate: this crate does not publish against a release candidate. v2.2.1
+# was published against the stable v26.11.1; this pin tests v26.11.2-rc.3, the
+# first engine with the scalar function ABI, in CI. Switch to a stable engine and
+# rerun the matrix before publishing the crate. Backup, restore and statement
+# analysis require v26.7.2-rc.2 or newer.
+engine = "v26.11.2-rc.3"
 
 [package.metadata.docs.rs]
 # docs.rs cannot download libchdb or link native libraries. DOCS_RS uses the
-# bundled v26.11.1 C header to generate bindings without native linkage.
+# bundled v26.11.2-rc.3 C header to generate bindings without native linkage.
 # Do not pass --cfg docsrs via rustc-args: it reaches dependencies too, and
 # lexical-util 1.0.7 uses a feature removed in recent nightly compilers.
 features = ["arrow"]

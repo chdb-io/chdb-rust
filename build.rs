@@ -6,7 +6,7 @@ use std::process::Command;
 /// The engine this crate is developed against, used when no libchdb is already
 /// present. Keep it on its own line and in step with CHDB_ENGINE_PIN in
 /// update_libchdb.sh: the release check greps for both when it proposes a bump.
-const CHDB_ENGINE_PIN: &str = "v26.11.1";
+const CHDB_ENGINE_PIN: &str = "v26.11.2-rc.3";
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(direct_arrow_insert)");
@@ -20,7 +20,7 @@ fn main() {
         // checks the header's version against the pin.
         // This also keeps the public API visible in rustdoc without passing a
         // docsrs cfg to every dependency.
-        let header = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/chdb-ffi-v26.11.1.h");
+        let header = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/chdb-ffi-v26.11.2-rc.3.h");
         let expected = format!(
             "#define CHDB_VERSION \"{}\"",
             CHDB_ENGINE_PIN.trim_start_matches('v')

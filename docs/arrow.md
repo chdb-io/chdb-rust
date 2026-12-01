@@ -7,7 +7,7 @@ Use this page to choose an Apache Arrow path in `chdb-rust` 2.2.x. The `arrow` f
 chdb-rust = "2.2"
 ```
 
-The tested native engine is [chdb-core v26.11.1](https://github.com/chdb-io/chdb-core/releases/tag/v26.11.1). A normal build downloads its matching `libchdb` and header for Linux or macOS on x86_64 or arm64. If you supply `CHDB_LIB_DIR`, also supply the matching `chdb.h` via `CHDB_INCLUDE_DIR` when necessary; the automatic runtime version check applies to a fetched engine, not to a caller-supplied library. Import Arrow types through `chdb_rust::arrow` to use the same Arrow version as the binding.
+The tested native engine is [chdb-core v26.11.2-rc.3](https://github.com/chdb-io/chdb-core/releases/tag/v26.11.2-rc.3), a release candidate. A normal build downloads its matching `libchdb` and header for Linux or macOS on x86_64 or arm64. If you supply `CHDB_LIB_DIR`, also supply the matching `chdb.h` via `CHDB_INCLUDE_DIR` when necessary; the automatic runtime version check applies to a fetched engine, not to a caller-supplied library. Import Arrow types through `chdb_rust::arrow` to use the same Arrow version as the binding.
 
 ## Query an in-memory reader, insert a batch, and read typed results
 
@@ -72,4 +72,4 @@ If your application already uses a verified Arrow Database Connectivity (ADBC) d
 ## Further references
 
 - [Whole-result example](../examples/15_arrow_query.rs), [typed streaming example](../examples/12_arrow_query_stream.rs), and [input registration tests](../tests/arrow_registration.rs).
-- [Arrow result and type tests](../tests/arrow_query.rs), [insert tests](../tests/arrow_insert.rs), and the [chdb-core v26.11.1 native Arrow contract](https://github.com/chdb-io/chdb-core/blob/v26.11.1/docs/NATIVE_ARROW_BINDING_CONTRACT.md).
+- [Arrow result and type tests](../tests/arrow_query.rs), [insert tests](../tests/arrow_insert.rs), and the [chdb-core v26.11.2-rc.3 native Arrow contract](https://github.com/chdb-io/chdb-core/blob/v26.11.2-rc.3/docs/NATIVE_ARROW_BINDING_CONTRACT.md).
