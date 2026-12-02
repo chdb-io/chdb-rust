@@ -1173,7 +1173,388 @@ mod abi {
 
     #[cfg(test)]
     mod tests {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use arrow::array::{
+            make_array, ArrayData, ArrayRef, AsArray, BooleanArray, Int64Array, StringArray,
+            UInt64Array,
+        };
+        use arrow::buffer::{Buffer, NullBuffer};
+        use arrow::datatypes::{Fields, Int64Type, UInt64Type};
+
         use super::*;
+        use crate::callback::refuse_inside;
+
+        /// A struct of arguments as the C Data chDB hands the callback.
+        fn exported(arguments: &StructArray) -> (FFI_ArrowSchema, FFI_ArrowArray) {
+            let schema = FFI_ArrowSchema::try_from(arguments.data_type()).expect("exportable");
+            (schema, FFI_ArrowArray::new(&arguments.to_data()))
+        }
+
+        /// One Int64 argument column as C Data, and the buffer behind it, whose
+        /// reference count shows whether anything still holds the arguments.
+        fn int64_arguments(values: Vec<i64>) -> (Buffer, FFI_ArrowSchema, FFI_ArrowArray) {
+            let values = Int64Array::from(values);
+            let buffer = values.values().inner().clone();
+            let (schema, array) = exported(&StructArray::from(vec![(
+                Arc::new(Field::new("c0", DataType::Int64, false)),
+                Arc::new(values) as ArrayRef,
+            )]));
+            (buffer, schema, array)
+        }
+
+        /// Runs `call` on one batch the way chDB does: the arguments as C Data,
+        /// zeroed result structs and an error buffer, then releasing whatever
+        /// is left in the argument structs. Returns the result's field and
+        /// values, or the error the callback wrote.
+        fn run(
+            invoke: &Invoke,
+            mut schema: FFI_ArrowSchema,
+            mut arguments: FFI_ArrowArray,
+        ) -> std::result::Result<(Field, ArrayRef), String> {
+            let mut result_schema = FFI_ArrowSchema::empty();
+            let mut result = FFI_ArrowArray::empty();
+            let mut error = [0 as c_char; 256];
+            let code = unsafe {
+                call(
+                    ptr::from_ref(invoke).cast_mut().cast(),
+                    ptr::addr_of_mut!(schema).cast(),
+                    ptr::addr_of_mut!(arguments).cast(),
+                    ptr::addr_of_mut!(result_schema).cast(),
+                    ptr::addr_of_mut!(result).cast(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            drop((schema, arguments));
+            if code != 0 {
+                assert!(
+                    result.is_released(),
+                    "a failed batch leaves the result zeroed"
+                );
+                let end = error.iter().position(|&c| c == 0).expect("NUL-terminated");
+                let bytes: Vec<u8> = error[..end].iter().map(|&c| c as u8).collect();
+                return Err(String::from_utf8(bytes).expect("UTF-8"));
+            }
+            let field = Field::try_from(&result_schema).expect("a result schema");
+            let data = unsafe { from_ffi(result, &result_schema) }.expect("a result array");
+            Ok((field, make_array(data)))
+        }
+
+        fn plus_one() -> Invoke {
+            Box::new(
+                |input: RecordBatch| -> std::result::Result<ArrayRef, FunctionError> {
+                    let x = input.column(0).as_primitive::<Int64Type>();
+                    Ok(Arc::new(x.unary::<_, Int64Type>(|v| v + 1)))
+                },
+            )
+        }
+
+        #[test]
+        fn a_batch_crosses_the_callback_and_its_arguments_are_released() {
+            let (buffer, schema, arguments) = int64_arguments(vec![1, 2, 3]);
+            assert_eq!(
+                buffer.strong_count(),
+                2,
+                "this test and the exported arguments"
+            );
+
+            let (field, result) = run(&plus_one(), schema, arguments).unwrap();
+            assert_eq!(
+                result.as_primitive::<Int64Type>(),
+                &Int64Array::from(vec![2, 3, 4])
+            );
+            // Nullable, so that a function may answer NULL for a Nullable type.
+            assert!(field.is_nullable());
+            assert_eq!(
+                buffer.strong_count(),
+                1,
+                "the arguments were released with the batch"
+            );
+        }
+
+        #[test]
+        fn a_result_made_of_its_input_holds_the_arguments_until_it_is_released() {
+            let echo: Invoke = Box::new(|input| Ok(input.column(0).clone()));
+            let (buffer, schema, arguments) = int64_arguments(vec![1, 2, 3]);
+
+            let (_, result) = run(&echo, schema, arguments).unwrap();
+            assert_eq!(
+                result.as_primitive::<Int64Type>(),
+                &Int64Array::from(vec![1, 2, 3])
+            );
+            assert_eq!(buffer.strong_count(), 2, "the result still holds them");
+            drop(result);
+            assert_eq!(
+                buffer.strong_count(),
+                1,
+                "releasing the result released them"
+            );
+        }
+
+        #[derive(Debug)]
+        struct PanicsOnDisplay;
+
+        impl std::fmt::Display for PanicsOnDisplay {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                panic!("display panic")
+            }
+        }
+
+        impl std::error::Error for PanicsOnDisplay {}
+
+        #[test]
+        fn a_failed_batch_says_why_and_still_releases_its_arguments() {
+            let failing: [(Invoke, &str); 4] = [
+                (Box::new(|_| Err("no such key".into())), "no such key"),
+                (Box::new(|_| panic!("kaboom")), "panicked: kaboom"),
+                // Formatting the error happens inside the containment too.
+                (
+                    Box::new(|_| Err(Box::new(PanicsOnDisplay))),
+                    "panicked: display panic",
+                ),
+                (
+                    Box::new(|input| Ok(Arc::new(Int64Array::from(vec![0; input.num_rows() + 1])))),
+                    "returned 4 values for a batch of 3 rows",
+                ),
+            ];
+            for (invoke, expected) in failing {
+                let (buffer, schema, arguments) = int64_arguments(vec![1, 2, 3]);
+                assert_eq!(run(&invoke, schema, arguments).unwrap_err(), expected);
+                assert_eq!(buffer.strong_count(), 1, "{expected}: arguments released");
+                assert!(
+                    refuse_inside("chdb_query_n").is_ok(),
+                    "{expected}: the thread is no longer marked"
+                );
+            }
+        }
+
+        #[test]
+        fn arguments_that_cannot_be_read_fail_the_batch_and_are_still_released() {
+            let never: Invoke =
+                Box::new(|_| unreachable!("unreadable arguments reach no function"));
+
+            // A NULL row in the struct of arguments.
+            let values = Int64Array::from(vec![1, 2]);
+            let buffer = values.values().inner().clone();
+            let (schema, arguments) = exported(
+                &StructArray::try_new(
+                    Fields::from(vec![Field::new("c0", DataType::Int64, false)]),
+                    vec![Arc::new(values) as ArrayRef],
+                    Some(NullBuffer::from(vec![true, false])),
+                )
+                .unwrap(),
+            );
+            let error = run(&never, schema, arguments).unwrap_err();
+            assert!(
+                error.contains("the struct of arguments has null rows"),
+                "{error}"
+            );
+            assert_eq!(buffer.strong_count(), 1);
+
+            // A plain column where the struct of arguments belongs.
+            let plain = Int64Array::from(vec![1]);
+            let error = run(
+                &never,
+                FFI_ArrowSchema::try_from(plain.data_type()).unwrap(),
+                FFI_ArrowArray::new(&plain.to_data()),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("expected a struct of arguments, got Int64"),
+                "{error}"
+            );
+
+            // A format arrow-rs does not know.
+            let (buffer, _, arguments) = int64_arguments(vec![1]);
+            let child = FFI_ArrowSchema::try_new("?", vec![], None).unwrap();
+            let unknown =
+                FFI_ArrowSchema::try_new("+s", vec![child.with_name("c0").unwrap()], None).unwrap();
+            let error = run(&never, unknown, arguments).unwrap_err();
+            assert!(error.starts_with("cannot read the arguments: "), "{error}");
+            assert_eq!(buffer.strong_count(), 1);
+
+            // A schema with more children than the array, on which arrow-rs panics.
+            let (buffer, _, arguments) = int64_arguments(vec![1]);
+            let two = FFI_ArrowSchema::try_from(&DataType::Struct(Fields::from(vec![
+                Field::new("c0", DataType::Int64, false),
+                Field::new("c1", DataType::Int64, false),
+            ])))
+            .unwrap();
+            let error = run(&never, two, arguments).unwrap_err();
+            assert!(error.starts_with("panicked: "), "{error}");
+            assert_eq!(buffer.strong_count(), 1, "released while unwinding");
+        }
+
+        #[test]
+        fn an_offset_is_honoured_at_every_level() {
+            // A struct whose own offset skips a row of its full-length
+            // children, which is how a C producer slices one.
+            let fields = Fields::from(vec![
+                Field::new("c0", DataType::Int64, true),
+                Field::new("c1", DataType::Utf8, false),
+            ]);
+            let data = ArrayData::builder(DataType::Struct(fields))
+                .len(3)
+                .offset(1)
+                .child_data(vec![
+                    Int64Array::from(vec![Some(10), None, Some(12), Some(13)]).into_data(),
+                    StringArray::from(vec!["w", "x", "y", "z"]).into_data(),
+                ])
+                .build()
+                .unwrap();
+            let mut schema = FFI_ArrowSchema::try_from(data.data_type()).unwrap();
+            let mut array = FFI_ArrowArray::new(&data);
+            let batch = unsafe { import(&mut schema, &mut array) }.unwrap();
+            assert!(
+                array.is_released(),
+                "the arguments moved out of chDB's struct"
+            );
+            assert_eq!(batch.num_rows(), 3);
+            assert_eq!(
+                batch.column(0).as_primitive::<Int64Type>(),
+                &Int64Array::from(vec![None, Some(12), Some(13)])
+            );
+            assert_eq!(
+                batch.column(1).as_string::<i32>(),
+                &StringArray::from(vec!["x", "y", "z"])
+            );
+
+            // Children with offsets of their own, NULL bits off a byte boundary.
+            let ints = Int64Array::from(vec![Some(0), Some(1), Some(2), None, Some(4)]).slice(2, 3);
+            let strings = StringArray::from(vec!["a", "bb", "ccc", "dddd"]).slice(1, 3);
+            let (mut schema, mut array) = exported(&StructArray::from(vec![
+                (
+                    Arc::new(Field::new("c0", DataType::Int64, true)),
+                    Arc::new(ints) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("c1", DataType::Utf8, false)),
+                    Arc::new(strings) as ArrayRef,
+                ),
+            ]));
+            let batch = unsafe { import(&mut schema, &mut array) }.unwrap();
+            assert_eq!(
+                batch.column(0).as_primitive::<Int64Type>(),
+                &Int64Array::from(vec![Some(2), None, Some(4)])
+            );
+            assert_eq!(
+                batch.column(1).as_string::<i32>(),
+                &StringArray::from(vec!["bb", "ccc", "dddd"])
+            );
+        }
+
+        #[test]
+        fn a_batch_without_arguments_keeps_its_row_count() {
+            let batch_rows: Invoke = Box::new(
+                |input: RecordBatch| -> std::result::Result<ArrayRef, FunctionError> {
+                    assert_eq!(input.num_columns(), 0);
+                    let rows = input.num_rows();
+                    Ok(Arc::new(UInt64Array::from(vec![rows as u64; rows])))
+                },
+            );
+            let (schema, arguments) = exported(&StructArray::new_empty_fields(5, None));
+            let (_, result) = run(&batch_rows, schema, arguments).unwrap();
+            assert_eq!(
+                result.as_primitive::<UInt64Type>(),
+                &UInt64Array::from(vec![5; 5])
+            );
+        }
+
+        #[test]
+        fn the_function_runs_with_its_thread_marked() {
+            let refused: Invoke = Box::new(
+                |input: RecordBatch| -> std::result::Result<ArrayRef, FunctionError> {
+                    let refused = refuse_inside("chdb_query_n").is_err();
+                    Ok(Arc::new(BooleanArray::from(vec![
+                        refused;
+                        input.num_rows()
+                    ])))
+                },
+            );
+            let (_, schema, arguments) = int64_arguments(vec![1]);
+            let (_, result) = run(&refused, schema, arguments).unwrap();
+            assert!(
+                result.as_boolean().value(0),
+                "a call from inside was refused"
+            );
+            assert!(
+                refuse_inside("chdb_query_n").is_ok(),
+                "the thread is unmarked after"
+            );
+        }
+
+        /// Counts its drops, and records whether its thread was marked as
+        /// running a scalar function when it was dropped.
+        struct DropProbe {
+            drops: Arc<AtomicUsize>,
+            marked: Arc<AtomicBool>,
+        }
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let marked = refuse_inside("chdb_query_n").is_err();
+                self.marked.store(marked, Ordering::SeqCst);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[test]
+        fn destroy_drops_the_state_once_with_its_thread_marked() {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let marked = Arc::new(AtomicBool::new(false));
+            let probe = DropProbe {
+                drops: drops.clone(),
+                marked: marked.clone(),
+            };
+            let invoke: Invoke = Box::new(move |input| {
+                let _ = &probe;
+                Ok(input.column(0).clone())
+            });
+
+            let user_data = Box::into_raw(Box::new(invoke));
+            unsafe { destroy(user_data.cast()) };
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert!(
+                marked.load(Ordering::SeqCst),
+                "dropped as if inside the function"
+            );
+            assert!(
+                refuse_inside("chdb_query_n").is_ok(),
+                "the thread is unmarked after"
+            );
+        }
+
+        struct PanicsOnDrop;
+
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("state drop")
+            }
+        }
+
+        #[test]
+        fn destroy_contains_a_state_whose_drop_panics() {
+            let rest = Arc::new(());
+            let state = (PanicsOnDrop, Arc::clone(&rest));
+            let invoke: Invoke = Box::new(move |input| {
+                let _ = &state;
+                Ok(input.column(0).clone())
+            });
+
+            // A panic escaping destroy would abort the process here.
+            let user_data = Box::into_raw(Box::new(invoke));
+            unsafe { destroy(user_data.cast()) };
+            assert_eq!(
+                Arc::strong_count(&rest),
+                1,
+                "the rest of the state was dropped"
+            );
+            assert!(
+                refuse_inside("chdb_query_n").is_ok(),
+                "the thread is unmarked after"
+            );
+        }
 
         fn written(message: &str, size: usize) -> String {
             let mut buffer = vec![0x7f as c_char; size];
@@ -1192,6 +1573,36 @@ mod abi {
             assert_eq!(written("aé", 3), "a");
             assert_eq!(written("before\0after", 64), "before\\0after");
             assert_eq!(written("anything", 1), "");
+        }
+
+        #[test]
+        fn a_cut_never_splits_a_character_or_writes_past_the_terminator() {
+            // "a😀" is a one-byte and a four-byte character, and every buffer
+            // too short for both keeps the "a" alone.
+            for size in 2..=5 {
+                assert_eq!(written("a😀", size), "a", "a buffer of {size}");
+            }
+            assert_eq!(written("a😀", 6), "a😀");
+            assert_eq!(written("boom", 5), "boom", "an exact fit");
+            // Escaping comes first, so the cut counts the escaped text.
+            assert_eq!(written("\0\0", 5), "\\0\\0");
+            assert_eq!(written("\0\0", 3), "\\0");
+
+            let mut buffer = [0x7f as c_char; 8];
+            unsafe { write_error("ab", buffer.as_mut_ptr(), buffer.len()) };
+            assert_eq!(buffer[..3], [b'a' as c_char, b'b' as c_char, 0]);
+            assert!(
+                buffer[3..].iter().all(|&c| c == 0x7f),
+                "what follows the terminator is left as it was"
+            );
+        }
+
+        #[test]
+        fn no_buffer_or_no_room_writes_nothing() {
+            unsafe { write_error("boom", ptr::null_mut(), 16) };
+            let mut buffer = [0x7f as c_char; 4];
+            unsafe { write_error("boom", buffer.as_mut_ptr(), 0) };
+            assert!(buffer.iter().all(|&c| c == 0x7f));
         }
 
         #[derive(Debug)]
@@ -1225,6 +1636,59 @@ mod abi {
             assert_eq!(describe("plain".into()), "plain");
         }
 
+        /// An error with `causes` more errors behind it.
+        #[derive(Debug)]
+        struct Chain(Option<Box<Chain>>);
+
+        impl Chain {
+            fn with_causes(causes: usize) -> Self {
+                Self((causes > 0).then(|| Box::new(Self::with_causes(causes - 1))))
+            }
+        }
+
+        impl std::fmt::Display for Chain {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("link")
+            }
+        }
+
+        impl std::error::Error for Chain {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.0.as_deref().map(|cause| cause as _)
+            }
+        }
+
+        /// An error that is its own cause.
+        #[derive(Debug)]
+        struct Cycle;
+
+        impl std::fmt::Display for Cycle {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("cycle")
+            }
+        }
+
+        impl std::error::Error for Cycle {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self)
+            }
+        }
+
+        #[test]
+        fn a_chain_of_causes_is_bounded_even_when_it_is_a_cycle() {
+            let parts = |error: FunctionError| describe(error).split(": ").count();
+            assert_eq!(
+                parts(Box::new(Chain::with_causes(MAX_CAUSES))),
+                MAX_CAUSES + 1,
+                "a chain at the bound is shown whole"
+            );
+            assert_eq!(
+                parts(Box::new(Chain::with_causes(MAX_CAUSES + 5))),
+                MAX_CAUSES + 1
+            );
+            assert_eq!(parts(Box::new(Cycle)), MAX_CAUSES + 1);
+        }
+
         #[test]
         fn a_panic_payload_becomes_a_message() {
             let caught = |f: fn()| panic_message(catch_unwind(f).unwrap_err());
@@ -1235,19 +1699,34 @@ mod abi {
                 "panicked: a panic payload that is not a string"
             );
         }
+
+        #[test]
+        fn a_payload_whose_drop_panics_is_contained() {
+            let payload = catch_unwind(|| std::panic::panic_any(PanicsOnDrop)).unwrap_err();
+            assert_eq!(
+                panic_message(payload),
+                "panicked: a panic payload that is not a string"
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rows::{build, reader};
+    use super::rows::{build, call, reader};
     use super::*;
     use arrow::array::{
-        Array, AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
-        FixedSizeBinaryArray, Float64Array, Int32Array, Int64Array, ListArray, MapBuilder,
-        StringArray, StringBuilder, StructArray, TimestampMillisecondArray, UInt64Array,
+        Array, AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array,
+        FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
+        Int8Array, LargeBinaryArray, LargeStringArray, ListArray, MapBuilder, NullArray,
+        RecordBatchOptions, StringArray, StringBuilder, StructArray, Time32SecondArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
     };
-    use arrow::datatypes::{DataType, Field, Int64Type, TimeUnit};
+    use arrow::datatypes::{
+        i256, DataType, Field, Float64Type, Int64Type, Schema, TimeUnit, UInt64Type,
+    };
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
     use crate::error::Error;
@@ -1285,6 +1764,123 @@ mod tests {
         );
         let dates = Date32Array::from(vec![19782]);
         assert_eq!(read_all(&dates, &field_of(&dates)), [Value::Date(19782)]);
+
+        let fixed = FixedSizeBinaryArray::try_from_iter([[1_u8, 2, 3]].into_iter()).unwrap();
+        let columns: [(ArrayRef, Value); 13] = [
+            (Arc::new(Int8Array::from(vec![-8])), Value::Int8(-8)),
+            (Arc::new(Int16Array::from(vec![-16])), Value::Int16(-16)),
+            (
+                Arc::new(Int64Array::from(vec![i64::MIN])),
+                Value::Int64(i64::MIN),
+            ),
+            (
+                Arc::new(UInt8Array::from(vec![u8::MAX])),
+                Value::UInt8(u8::MAX),
+            ),
+            (Arc::new(UInt16Array::from(vec![16])), Value::UInt16(16)),
+            (Arc::new(UInt32Array::from(vec![32])), Value::UInt32(32)),
+            (
+                Arc::new(UInt64Array::from(vec![u64::MAX])),
+                Value::UInt64(u64::MAX),
+            ),
+            (Arc::new(Float32Array::from(vec![1.5])), Value::Float32(1.5)),
+            (
+                Arc::new(Float64Array::from(vec![-2.25])),
+                Value::Float64(-2.25),
+            ),
+            (
+                Arc::new(LargeStringArray::from(vec!["large"])),
+                Value::from("large"),
+            ),
+            (
+                Arc::new(LargeBinaryArray::from(vec![&b"\x00\x01"[..]])),
+                Value::Bytes(vec![0, 1]),
+            ),
+            (Arc::new(fixed), Value::Bytes(vec![1, 2, 3])),
+            (Arc::new(NullArray::new(1)), Value::Null),
+        ];
+        for (column, expected) in columns {
+            assert_eq!(
+                read_all(column.as_ref(), &field_of(column.as_ref())),
+                [expected],
+                "{}",
+                column.data_type()
+            );
+        }
+    }
+
+    #[test]
+    fn sliced_columns_are_read_from_their_offset() {
+        // The NULL bit of row 1 sits at bit 3, off a byte boundary.
+        let ints = Int64Array::from(vec![Some(0), Some(1), Some(2), None, Some(4)]).slice(2, 3);
+        assert_eq!(
+            read_all(&ints, &field_of(&ints)),
+            [Value::Int64(2), Value::Null, Value::Int64(4)]
+        );
+        let strings = StringArray::from(vec!["a", "bb", "ccc"]).slice(1, 2);
+        assert_eq!(
+            read_all(&strings, &field_of(&strings)),
+            [Value::from("bb"), Value::from("ccc")]
+        );
+        let lists = ListArray::from_iter_primitive::<Int64Type, _, _>([
+            Some(vec![Some(1)]),
+            Some(vec![Some(2), Some(3)]),
+            None,
+        ])
+        .slice(1, 2);
+        assert_eq!(
+            read_all(&lists, &field_of(&lists)),
+            [
+                Value::Array(vec![Value::Int64(2), Value::Int64(3)]),
+                Value::Null
+            ]
+        );
+        let tuples = StructArray::from(vec![(
+            Arc::new(Field::new("a", DataType::Int64, false)),
+            Arc::new(Int64Array::from(vec![7, 8, 9])) as ArrayRef,
+        )])
+        .slice(2, 1);
+        assert_eq!(
+            read_all(&tuples, &field_of(&tuples)),
+            [Value::Tuple(vec![Value::Int64(9)])]
+        );
+    }
+
+    #[test]
+    fn dates_and_timestamps_come_back_as_they_went_in() {
+        let shanghai: Option<Arc<str>> = Some("Asia/Shanghai".into());
+        let columns: [ArrayRef; 5] = [
+            Arc::new(Date32Array::from(vec![Some(19782), None, Some(-1)])),
+            Arc::new(
+                TimestampSecondArray::from(vec![Some(1), None]).with_timezone_opt(shanghai.clone()),
+            ),
+            Arc::new(TimestampMillisecondArray::from(vec![Some(2), None])),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![Some(-3), None])
+                    .with_timezone_opt(shanghai.clone()),
+            ),
+            Arc::new(TimestampNanosecondArray::from(vec![Some(4), None]).with_timezone("UTC")),
+        ];
+        for column in &columns {
+            // Read as a row function's arguments, returned as its results: the
+            // same Arrow type, unit and time zone included, and the same values.
+            let values = read_all(column.as_ref(), &field_of(column.as_ref()));
+            let rebuilt = build(&values).unwrap();
+            assert_eq!(
+                rebuilt.to_data(),
+                column.to_data(),
+                "{}",
+                column.data_type()
+            );
+        }
+        assert_eq!(
+            read_all(columns[3].as_ref(), &field_of(columns[3].as_ref()))[0],
+            Value::Timestamp {
+                value: -3,
+                unit: TimeUnit::Microsecond,
+                timezone: shanghai,
+            }
+        );
     }
 
     #[test]
@@ -1325,6 +1921,15 @@ mod tests {
                 unit: TimeUnit::Millisecond,
                 timezone: Some("UTC".into()),
             }]
+        );
+
+        // Decimal(76, 10), which chDB sends as a 256-bit decimal.
+        let wide = Decimal256Array::from(vec![Some(i256::from_i128(15_000_000_000)), None])
+            .with_precision_and_scale(76, 10)
+            .unwrap();
+        assert_eq!(
+            read_all(&wide, &field_of(&wide)),
+            [Value::from("1.5000000000"), Value::Null]
         );
     }
 
@@ -1452,6 +2057,203 @@ mod tests {
     }
 
     #[test]
+    fn mixed_results_unify_whatever_their_order() {
+        // Unsigned first, then signed: Int64, since every value fits.
+        let array = build(&[Value::UInt32(7), Value::Int8(-1)]).unwrap();
+        assert_eq!(
+            array.as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![7, -1])
+        );
+        let array = build(&[Value::Int64(i64::MIN), Value::UInt64(i64::MAX as u64)]).unwrap();
+        assert_eq!(
+            array.as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![i64::MIN, i64::MAX])
+        );
+
+        // A float anywhere makes the batch Float64, unsigned integers too.
+        let array = build(&[Value::UInt64(u64::MAX), Value::Null, Value::Float64(0.5)]).unwrap();
+        assert_eq!(
+            array.as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![Some(u64::MAX as f64), None, Some(0.5)])
+        );
+        let array = build(&[Value::Null, Value::Float32(0.25), Value::Int64(-3)]).unwrap();
+        assert_eq!(
+            array.as_primitive::<Float64Type>(),
+            &Float64Array::from(vec![None, Some(0.25), Some(-3.0)])
+        );
+
+        // Bytes first, then text: Binary, the text as its UTF-8 bytes.
+        let array = build(&[Value::Bytes(vec![0xff]), Value::Null, Value::from("é")]).unwrap();
+        assert_eq!(
+            array.as_binary::<i32>(),
+            &BinaryArray::from(vec![Some(&[0xff][..]), None, Some("é".as_bytes())])
+        );
+        // Text alone stays UTF-8, NULLs included.
+        let array = build(&[Value::from("a"), Value::Null]).unwrap();
+        assert_eq!(
+            array.as_string::<i32>(),
+            &StringArray::from(vec![Some("a"), None])
+        );
+
+        assert_eq!(build(&[]).unwrap().len(), 0, "a batch of no rows");
+    }
+
+    #[test]
+    fn dates_timestamps_and_booleans_mix_with_no_other_kind() {
+        let instant = |unit, timezone: Option<&str>| Value::Timestamp {
+            value: 1,
+            unit,
+            timezone: timezone.map(Arc::from),
+        };
+        let cases = [
+            (
+                vec![Value::Date(1), Value::Int32(1)],
+                "returned Int32 for row 1",
+            ),
+            (
+                vec![Value::Bool(true), Value::Int64(1)],
+                "returned Int64 for row 1",
+            ),
+            (
+                vec![Value::Bytes(vec![]), Value::Bool(false)],
+                "returned Bool for row 1",
+            ),
+            (
+                vec![Value::Date(1), instant(TimeUnit::Second, None)],
+                "returned a Timestamp in Second for row 1",
+            ),
+            (
+                vec![
+                    instant(TimeUnit::Millisecond, Some("UTC")),
+                    instant(TimeUnit::Millisecond, Some("Asia/Shanghai")),
+                ],
+                "returned a Timestamp in Millisecond at Asia/Shanghai for row 1",
+            ),
+            (
+                vec![
+                    instant(TimeUnit::Millisecond, Some("UTC")),
+                    instant(TimeUnit::Millisecond, None),
+                ],
+                "returned a Timestamp in Millisecond for row 1",
+            ),
+            (
+                vec![Value::Null, Value::Tuple(vec![])],
+                "cannot return Tuple; implement VArrowScalar",
+            ),
+            (
+                vec![Value::Map(vec![])],
+                "cannot return Map; implement VArrowScalar",
+            ),
+        ];
+        for (values, fragment) in cases {
+            let err = build(&values).unwrap_err();
+            assert!(err.contains(fragment), "{values:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_row_function_sees_each_row_in_order() {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "c0",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+            ),
+            (
+                "c1",
+                Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let rows = RefCell::new(Vec::new());
+        let result = call(
+            &|args: &[Value]| -> Result<Value, FunctionError> {
+                rows.borrow_mut().push(args.to_vec());
+                Ok(Value::from(args.len() as u64))
+            },
+            &batch,
+        )
+        .unwrap();
+        assert_eq!(
+            rows.into_inner(),
+            [
+                vec![Value::Int64(1), Value::from("a")],
+                vec![Value::Null, Value::from("b")],
+                vec![Value::Int64(3), Value::from("c")],
+            ]
+        );
+        assert_eq!(
+            result.as_primitive::<UInt64Type>(),
+            &UInt64Array::from(vec![2, 2, 2])
+        );
+    }
+
+    #[test]
+    fn the_first_failing_row_fails_the_batch() {
+        let batch = RecordBatch::try_from_iter([(
+            "c0",
+            Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
+        )])
+        .unwrap();
+        let calls = Cell::new(0);
+        let err = call(
+            &|args: &[Value]| -> Result<Value, FunctionError> {
+                calls.set(calls.get() + 1);
+                match args[0] {
+                    Value::Int64(2) => Err("row two".into()),
+                    ref value => Ok(value.clone()),
+                }
+            },
+            &batch,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "row two");
+        assert_eq!(calls.get(), 3, "the rows after it were not computed");
+    }
+
+    #[test]
+    fn an_unreadable_argument_fails_before_any_row_runs() {
+        let batch = RecordBatch::try_from_iter([
+            ("c0", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            ("c1", Arc::new(Time32SecondArray::from(vec![1])) as ArrayRef),
+        ])
+        .unwrap();
+        let err = call(
+            &|_: &[Value]| -> Result<Value, FunctionError> { unreachable!("no row runs") },
+            &batch,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("argument 2: ") && err.contains("implement VArrowScalar"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_function_without_arguments_runs_once_per_row() {
+        let batch = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(4)),
+        )
+        .unwrap();
+        let calls = Cell::new(0_i64);
+        let result = call(
+            &|args: &[Value]| -> Result<Value, FunctionError> {
+                assert!(args.is_empty());
+                calls.set(calls.get() + 1);
+                Ok(Value::from(calls.get()))
+            },
+            &batch,
+        )
+        .unwrap();
+        assert_eq!(
+            result.as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![1, 2, 3, 4])
+        );
+    }
+
+    #[test]
     fn values_convert_from_rust_types() {
         assert_eq!(Value::from(Some(5_i64)), Value::Int64(5));
         assert_eq!(Value::from(None::<i64>), Value::Null);
@@ -1461,15 +2263,60 @@ mod tests {
         assert_eq!(Value::UInt32(7).as_i64(), Some(7));
         assert_eq!(Value::Int16(2).as_f64(), Some(2.0));
         assert_eq!(Value::from("x").as_bytes(), Some(&b"x"[..]));
+
+        // Each Rust type becomes the variant of its own name.
+        assert_eq!(Value::from(true), Value::Bool(true));
+        assert_eq!(Value::from(-1_i8), Value::Int8(-1));
+        assert_eq!(Value::from(-2_i16), Value::Int16(-2));
+        assert_eq!(Value::from(-3_i32), Value::Int32(-3));
+        assert_eq!(Value::from(-4_i64), Value::Int64(-4));
+        assert_eq!(Value::from(1_u8), Value::UInt8(1));
+        assert_eq!(Value::from(2_u16), Value::UInt16(2));
+        assert_eq!(Value::from(3_u32), Value::UInt32(3));
+        assert_eq!(Value::from(4_u64), Value::UInt64(4));
+        assert_eq!(Value::from(0.5_f32), Value::Float32(0.5));
+        assert_eq!(Value::from(0.25_f64), Value::Float64(0.25));
+        assert_eq!(Value::from(String::from("s")), Value::String("s".into()));
+        assert_eq!(Value::from(vec![1_u8]), Value::Bytes(vec![1]));
+        assert_eq!(Value::from(Some("t")), Value::from("t"));
+    }
+
+    #[test]
+    fn accessors_answer_only_for_what_fits() {
+        assert_eq!(Value::Int64(i64::MIN).as_i64(), Some(i64::MIN));
+        assert_eq!(Value::Int64(5).as_u64(), Some(5));
+        assert_eq!(Value::Int64(-1).as_u64(), None);
+        assert_eq!(Value::UInt64(u64::MAX).as_u64(), Some(u64::MAX));
+        // Nothing is truncated, parsed or reinterpreted along the way.
+        assert_eq!(Value::Float64(1.5).as_i64(), None);
+        assert_eq!(Value::from("1").as_i64(), None);
+        assert_eq!(Value::Bool(true).as_i64(), None);
+        assert_eq!(Value::Date(3).as_i64(), None);
+        assert_eq!(Value::from("1").as_f64(), None);
+        assert_eq!(Value::Int8(1).as_bool(), None);
+        assert_eq!(Value::Bytes(b"a".to_vec()).as_str(), None);
+        assert_eq!(Value::Int64(1).as_bytes(), None);
+        assert_eq!(Value::Null.as_i64(), None);
+        assert!(Value::Null.is_null());
+        assert!(!Value::Int64(0).is_null() && !Value::from("").is_null());
     }
 
     #[test]
     fn registration_says_whether_the_engine_has_the_abi() {
         let conn = Connection::open_in_memory().unwrap();
         let signature = ScalarFunctionSignature::exact(&["Int64"], "Int64");
-        let registered =
-            conn.register_row_function("rs_unit_abi", signature, |args| Ok(args[0].clone()));
+        let state = Arc::new(());
+        let held = Arc::clone(&state);
+        let registered = conn.register_row_function("rs_unit_abi", signature, move |args| {
+            let _ = &held;
+            Ok(args[0].clone())
+        });
         let dropped = drop_scalar_function("rs_unit_abi");
+        assert_eq!(
+            Arc::strong_count(&state),
+            1,
+            "the state went with the dropped function, or with the refused registration"
+        );
         if cfg!(has_scalar_function_abi) {
             registered.unwrap();
             dropped.unwrap();
@@ -1497,5 +2344,51 @@ mod tests {
             .with_special_null_handling(true)
             .with_binary_strings(true);
         assert!(signature.volatile && signature.special_null_handling && signature.binary_strings);
+    }
+
+    #[cfg(has_scalar_function_abi)]
+    #[test]
+    fn each_option_sets_its_own_flag_bit() {
+        // The values chdb.h gives chdb_scalar_function_flag.
+        let signature = ScalarFunctionSignature::exact(&["Int64"], "Int64");
+        assert_eq!(signature.flags(), 0);
+        assert_eq!(signature.clone().with_volatile(true).flags(), 1 << 0);
+        assert_eq!(
+            signature.clone().with_special_null_handling(true).flags(),
+            1 << 1
+        );
+        assert_eq!(signature.clone().with_binary_strings(true).flags(), 1 << 2);
+        let every = signature
+            .with_volatile(true)
+            .with_special_null_handling(true)
+            .with_binary_strings(true);
+        assert_eq!(every.flags(), 0b111);
+        assert_eq!(
+            every.with_special_null_handling(false).flags(),
+            0b101,
+            "an option can be turned off again"
+        );
+    }
+
+    #[test]
+    fn a_signature_keeps_its_types_as_written() {
+        // chDB, not the binding, reads them, Nullable and LowCardinality included.
+        let signature = ScalarFunctionSignature::exact(
+            &["Int64", "Array(Nullable(String))"],
+            "LowCardinality(String)",
+        );
+        assert_eq!(
+            signature.argument_types,
+            ["Int64", "Array(Nullable(String))"]
+        );
+        assert_eq!(signature.return_type, "LowCardinality(String)");
+        assert!(ScalarFunctionSignature::exact(&[], "UInt64")
+            .argument_types
+            .is_empty());
+        assert_ne!(
+            signature.clone(),
+            signature.with_volatile(true),
+            "the options are part of a signature"
+        );
     }
 }

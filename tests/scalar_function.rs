@@ -937,9 +937,17 @@ fn a_taken_name_or_a_bad_type_fails_registration_and_drops_the_state() {
         "only the refused one was dropped"
     );
 
-    let err = register("rs\0nul", sig(&["Int64"], "Int64")).unwrap_err();
-    assert!(matches!(err, Error::Nul(_)), "{err}");
-    assert_eq!(drops.load(Ordering::SeqCst), 7);
+    // A NUL byte cannot cross into C anywhere in the registration, and the
+    // binding refuses it before chDB is called.
+    for (name, signature) in [
+        ("rs\0nul", sig(&["Int64"], "Int64")),
+        ("rs_nul_argument", sig(&["Int64", "Str\0ing"], "Int64")),
+        ("rs_nul_return", sig(&["Int64"], "Int64\0")),
+    ] {
+        let err = register(name, signature).unwrap_err();
+        assert!(matches!(err, Error::Nul(_)), "{name:?}: {err}");
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 9);
 }
 
 #[test]

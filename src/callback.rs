@@ -88,4 +88,146 @@ mod tests {
         drop(outer);
         assert!(refuse_inside("chdb_query_n").is_ok());
     }
+
+    #[test]
+    fn a_panic_inside_the_scope_still_unmarks_the_thread() {
+        // The callback catches a function's panic and goes on, on the same
+        // thread, which must not stay marked.
+        let caught = std::panic::catch_unwind(|| {
+            let _scope = Scope::enter();
+            panic!("inside a function");
+        });
+        assert!(caught.is_err());
+        assert!(refuse_inside("chdb_query_n").is_ok());
+    }
+
+    /// Asserts that `result` is this crate refusing `call` inside a function.
+    fn refused<T>(result: Result<T>, call: &str) {
+        match result {
+            Err(Error::CalledFromScalarFunction { call: refused }) => assert_eq!(refused, call),
+            Err(e) => panic!("{call}: expected a refusal, got {e}"),
+            Ok(_) => panic!("{call} was not refused"),
+        }
+    }
+
+    #[test]
+    fn starting_work_in_chdb_is_refused_inside_a_function() {
+        use std::sync::Arc;
+
+        use crate::arrow_stream::{ArrowArray, ArrowSchema, ArrowStream};
+        use crate::connection::Connection;
+        use crate::format::{InputFormat, OutputFormat};
+        use crate::scalar_function::{drop_scalar_function, ScalarFunctionSignature, Value};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        let state = Arc::new(());
+        let held = Arc::clone(&state);
+        let inside = Scope::enter();
+
+        refused(Connection::open_in_memory(), "chdb_connect");
+        refused(crate::execute("SELECT 1", None), "chdb_connect");
+        refused(conn.query("SELECT 1", OutputFormat::CSV), "chdb_query_n");
+        refused(
+            conn.query_with_params("SELECT {x:UInt8}", OutputFormat::CSV, [("x", 1_u8)]),
+            "chdb_query_with_params_n",
+        );
+        refused(conn.query_arrow("SELECT 1"), "chdb_query_arrow_n");
+        refused(
+            conn.query_stream("SELECT 1", OutputFormat::CSV),
+            "chdb_stream_query_n",
+        );
+        refused(
+            conn.query_stream_with_params("SELECT {x:UInt8}", OutputFormat::CSV, [("x", 1_u8)]),
+            "chdb_stream_query_with_params_n",
+        );
+        refused(
+            conn.query_stream_arrow("SELECT 1"),
+            "chdb_stream_query_arrow_n",
+        );
+        refused(
+            conn.query_stream_arrow_with_params("SELECT {x:UInt8}", [("x", 1_u8)], None),
+            "chdb_stream_query_arrow_with_params_n",
+        );
+        refused(
+            conn.insert_stream("INSERT INTO t", InputFormat::CSV),
+            "chdb_stream_insert_n",
+        );
+        refused(
+            conn.insert_stream_with_params("INSERT INTO t", InputFormat::CSV, [("x", 1_u8)]),
+            "chdb_stream_insert_with_params_n",
+        );
+        // Refused before a handle is read, so null handles are enough.
+        let (stream, schema, array) = unsafe {
+            (
+                ArrowStream::from_raw(std::ptr::null_mut()),
+                ArrowSchema::from_raw(std::ptr::null_mut()),
+                ArrowArray::from_raw(std::ptr::null_mut()),
+            )
+        };
+        refused(conn.register_arrow_stream("t", &stream), "chdb_arrow_scan");
+        refused(
+            conn.register_arrow_array("t", &schema, &array),
+            "chdb_arrow_array_scan",
+        );
+        refused(
+            conn.unregister_arrow_table("t"),
+            "chdb_arrow_unregister_table",
+        );
+        #[cfg(direct_arrow_insert)]
+        {
+            let options = crate::arrow_options::InsertOptions::default();
+            refused(
+                conn.insert_arrow_array("t", &schema, &array, &options),
+                "chdb_insert_arrow_array",
+            );
+            refused(
+                conn.insert_arrow_stream("t", &stream, &options),
+                "chdb_insert_arrow_stream",
+            );
+        }
+        #[cfg(has_durable_abi)]
+        {
+            let archive = std::path::Path::new("/nonexistent/backup.tar.gz");
+            refused(conn.backup_database("d", archive), "chdb_backup_database_n");
+            refused(
+                conn.restore_database("d", archive),
+                "chdb_restore_database_n",
+            );
+            refused(
+                conn.classify_query("SELECT 1", None),
+                "chdb_classify_query_n",
+            );
+        }
+        refused(
+            conn.register_row_function(
+                "rs_refused_inside",
+                ScalarFunctionSignature::exact(&[], "UInt8"),
+                move |_| {
+                    let _ = &held;
+                    Ok(Value::UInt8(1))
+                },
+            ),
+            "chdb_create_scalar_function",
+        );
+        assert_eq!(
+            Arc::strong_count(&state),
+            1,
+            "the refused registration dropped its state"
+        );
+        refused(
+            drop_scalar_function("rs_refused_inside"),
+            "chdb_drop_scalar_function",
+        );
+        // This test holds a connection, so not even a missing refusal could
+        // shut the engine down under the other tests.
+        refused(crate::runtime::shutdown(), "chdb_shutdown");
+
+        drop(inside);
+        assert_eq!(
+            conn.query("SELECT 1", OutputFormat::CSV)
+                .unwrap()
+                .data_utf8_lossy(),
+            "1\n"
+        );
+    }
 }
