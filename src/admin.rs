@@ -176,6 +176,7 @@ impl Connection {
     /// so give every backup its own name. Also returns an error if the path is
     /// relative, outside the allowed path, or if the backup itself fails.
     pub fn backup_database(&self, database: &str, file_path: &Path) -> Result<()> {
+        crate::callback::refuse_inside("chdb_backup_database_n")?;
         let path = absolute_str(file_path, "backup")?;
         let result_ptr = unsafe {
             bindings::chdb_backup_database_n(
@@ -206,6 +207,7 @@ impl Connection {
     /// restoring into a database that already holds the archive's tables
     /// duplicates rows rather than failing. Restore into an empty database.
     pub fn restore_database(&self, database: &str, file_path: &Path) -> Result<()> {
+        crate::callback::refuse_inside("chdb_restore_database_n")?;
         let path = absolute_str(file_path, "restore")?;
         let result_ptr = unsafe {
             bindings::chdb_restore_database_n(
@@ -251,6 +253,7 @@ impl Connection {
         sql: &str,
         target_database: Option<&str>,
     ) -> Result<QueryAnalysis> {
+        crate::callback::refuse_inside("chdb_classify_query_n")?;
         let mut analysis = bindings::chdb_query_analysis_v1 {
             struct_size: std::mem::size_of::<bindings::chdb_query_analysis_v1>() as u32,
             statement_count: 0,

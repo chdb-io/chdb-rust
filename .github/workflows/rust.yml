@@ -83,6 +83,32 @@ jobs:
       run: "cargo test --features durable-s3 --lib -- --test-threads=1 durable::"
       env:
         RUST_BACKTRACE: full
+    # The arrow feature is on by default, so nothing above builds without it,
+    # and a test missing its required-features gate once broke this build
+    # unnoticed. Scalar functions, and the guard that refuses calls back into
+    # chDB from them, go in and out with the feature.
+    - name: Run the tests without default features
+      if: matrix.os == 'ubuntu-latest'
+      run: cargo test --no-default-features -- --test-threads=1
+      env:
+        RUST_BACKTRACE: full
+    # The scalar function ABI is read from the header at build time, so an
+    # engine without it has to go on building, warning-free, and running
+    # everything else, with registration reporting the ABI as unavailable.
+    # v26.11.1 is the newest engine without it. Last, because pointing
+    # CHDB_LIB_DIR elsewhere rebuilds the crate.
+    - name: Check an engine without the scalar function ABI
+      if: matrix.os == 'ubuntu-latest'
+      run: |
+        engine="$RUNNER_TEMP/chdb-core-v26.11.1"
+        mkdir -p "$engine"
+        curl -fsSL https://github.com/chdb-io/chdb-core/releases/download/v26.11.1/linux-x86_64-libchdb.tar.gz \
+          | tar -xz -C "$engine"
+        export CHDB_LIB_DIR="$engine" LD_LIBRARY_PATH="$engine"
+        cargo clippy --all-targets -- --deny warnings
+        cargo test --lib -- --test-threads=1
+      env:
+        RUST_BACKTRACE: full
 
   # Static linking, built and run rather than merely compiled. Until this job
   # existed the only step that enabled the feature was a `clippy --all-features`

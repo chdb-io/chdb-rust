@@ -20,6 +20,7 @@ Experimental [chDB](https://github.com/chdb-io/chdb) FFI bindings for Rust.
 - **Arrow batch streaming** (with the `arrow` feature): stream query results as `RecordBatch` values via the Arrow C Data Interface
 - **One-shot Arrow export** (with the `arrow` feature): take a whole result as an Arrow stream without Arrow IPC; conversion between ClickHouse and Arrow buffers may still copy data
 - **Arrow documentation map**: [choose the Rust Arrow guide, runnable example, IPC route, or ADBC alternative](docs/arrow.md)
+- **Scalar functions** (with the `arrow` feature): [call Rust from SQL](#scalar-functions), per row with `Value`s or per batch with Arrow arrays through `VArrowScalar`, the duckdb-rs shape; needs chdb-core v26.11.2-rc.3 or newer
 - **Thread-safe**: Connections and results can be safely sent between threads
 - **Version accessors**: which chdb-core release is linked, where it came from, and which ClickHouse it carries
 - **Backup, restore and statement analysis**: the chdb-core management ABI, on any engine that exports it
@@ -317,6 +318,150 @@ See [docs/examples.md](docs/examples.md#fast-bulk-inserts-arrow) for usage, or r
 ```bash
 cargo run --example 08_arrow_insert
 ```
+
+## Scalar Functions
+
+With the `arrow` feature, a Rust function can be called from SQL. There are two
+ways to write one, registered on any connection:
+
+- a closure called once per row, with the row's arguments as `Value`s, through
+  `register_row_function`;
+- a type implementing `VArrowScalar`, the shape of duckdb-rs's trait of the same
+  name, called once per batch of rows with an Arrow `RecordBatch` and returning
+  one Arrow array, through `register_scalar_function` (default state) or
+  `register_scalar_function_with_state`.
+
+```rust
+use std::sync::Arc;
+
+use chdb_rust::arrow::array::{ArrayRef, AsArray, RecordBatch};
+use chdb_rust::arrow::datatypes::Int64Type;
+use chdb_rust::connection::Connection;
+use chdb_rust::format::OutputFormat;
+use chdb_rust::scalar_function::{
+    drop_scalar_function, ScalarFunctionSignature, VArrowScalar, Value,
+};
+
+/// scale(Int64) -> Int64, multiplying by the factor it was registered with.
+struct Scale;
+
+impl VArrowScalar for Scale {
+    type State = i64;
+
+    fn invoke(factor: &i64, input: RecordBatch) -> Result<ArrayRef, Box<dyn std::error::Error>> {
+        let values = input.column(0).as_primitive::<Int64Type>();
+        Ok(Arc::new(values.unary::<_, Int64Type>(|v| v * factor)))
+    }
+
+    fn signature() -> ScalarFunctionSignature {
+        ScalarFunctionSignature::exact(&["Int64"], "Int64")
+    }
+}
+
+let conn = Connection::open_in_memory()?;
+conn.register_row_function(
+    "plus_one",
+    ScalarFunctionSignature::exact(&["Int64"], "Int64"),
+    |args| Ok(Value::from(args[0].as_i64().ok_or("expected an Int64")? + 1)),
+)?;
+conn.register_scalar_function_with_state::<Scale>("scale", 10)?;
+
+let result = conn.query(
+    "SELECT plus_one(scale(toInt64(number))) FROM numbers(3)",
+    OutputFormat::CSV,
+)?;
+assert_eq!(result.data_utf8_lossy(), "1\n11\n21\n");
+
+drop_scalar_function("plus_one")?;
+drop_scalar_function("scale")?;
+```
+
+`cargo run --example 17_scalar_function` runs a longer version.
+
+A signature names ClickHouse types, such as
+`exact(&["Int64", "Array(String)"], "Nullable(String)")`, and chDB checks it
+when the function is registered: an unknown or unsupported type, or a name
+already taken by a built-in function (in any case, for the case-insensitive
+ones), an aggregate function or another UDF, fails the registration.
+`Nullable` and `LowCardinality` around an argument type mean the type itself.
+A column of another type is accepted when it converts to the declared one
+without loss, and arrives converted: `Int32` for an `Int64` parameter, but not
+`UInt64`, which `numbers()` produces, so cast it with `toInt64`. A result is
+converted to the declared return type like `CAST`, and a value that does not
+fit, a NULL for a type that is not `Nullable` included, fails the query.
+
+The signature carries three options:
+
+| | without it | with it |
+| --- | --- | --- |
+| `with_special_null_handling(true)` | a row with a NULL argument yields NULL without reaching the function, and the result type becomes `Nullable` | NULLs reach the function as `Value::Null`, or Arrow nulls, and the declared return type is kept |
+| `with_volatile(true)` | a call with constant arguments, a call without arguments included, is evaluated once | evaluated for every row, like `rand()` |
+| `with_binary_strings(true)` | `String` arrives as UTF-8, and a value that is not valid UTF-8 fails the query | `String` arrives as bytes: `Value::Bytes`, or Arrow `Binary` |
+
+What each argument type arrives as, measured against v26.11.2-rc.3:
+
+| ClickHouse type | Arrow type | row-style `Value` |
+| --- | --- | --- |
+| `Bool` | `Boolean` | `Bool` |
+| `Int8` ... `Int64`, `UInt8` ... `UInt64` | the same | `Int8` ... `UInt64` |
+| `Float32`, `BFloat16` | `Float32` | `Float32` |
+| `Float64` | `Float64` | `Float64` |
+| `String` | `Utf8`, or `Binary` with binary strings | `String`, or `Bytes` |
+| `Enum8`, `Enum16`, `Int128` ... `UInt256` | `Utf8`, or `Binary` with binary strings | `String`, or `Bytes` |
+| `FixedString(N)` | `FixedSizeBinary(N)` | `Bytes` |
+| `Date`, `Date32` | `Date32` | `Date`: days since 1970-01-01 |
+| `DateTime` | `Timestamp(Second, tz)` | `Timestamp { value, unit, timezone }` |
+| `DateTime64(P)` | `Timestamp(Millisecond`, `Microsecond` or `Nanosecond, tz)`, the coarsest that holds `P` digits | `Timestamp { value, unit, timezone }` |
+| `Decimal(P, S)` | `Decimal128`, or `Decimal256` above 38 digits | `String`, e.g. `"-12.34"` |
+| `UUID` | `FixedSizeBinary(16)`, extension `arrow.uuid` | `String`, e.g. `"123e4567-e89b-12d3-a456-426614174000"` |
+| `IPv4`, `IPv6` | `UInt32`, `FixedSizeBinary(16)` | `UInt32`, `Bytes` |
+| `Array(T)` | `List` | `Array(Vec<Value>)` |
+| `Tuple(...)` | `Struct` | `Tuple(Vec<Value>)`, by position |
+| `Map(K, V)` | `Map` | `Map(Vec<(Value, Value)>)`, in order |
+
+A `LowCardinality` column arrives as its base type, and a `DateTime` without a
+time zone carries the session's. Other types, such as `Time`, reach a
+`VArrowScalar` as Arrow, and fail a row function with a message saying so.
+
+A row function returns `Value::Null`, `Bool`, an integer, a float, `String`,
+`Bytes`, `Date` or `Timestamp`, and the results of a batch become one Arrow
+array: integers become `Int64`, or `UInt64` when every one is unsigned;
+integers mixed with floats become `Float64`; strings mixed with bytes become
+`Binary`. chDB then converts that to the declared type, so a `Decimal`, `UUID`
+or `Date` result can also be returned as a string. A nested result needs
+`VArrowScalar`, which may return any Arrow array chDB can convert, a column of
+its input included.
+
+**Threads.** chDB calls a function once per block of rows, from several of its
+own threads at once, so `VArrowScalar::State` and a row closure are
+`Send + Sync`. A function must not call back into chDB, which a query on the
+connection running it would wait for forever, and neither may its state's
+`Drop`, which chDB runs on any thread once the function is dropped and no query
+uses it. On such a thread, connecting, running a statement, going on with a
+stream or an insert (`next_chunk`, `next_batch`, `append`, `finish`, and
+`io::Write` on an insert), registering or dropping anything and shutting down
+through this crate return `Error::CalledFromScalarFunction` instead of hanging.
+A cancel cannot report that, so there it does nothing and leaves the stream for
+later, and a connection, stream or insert dropped there is leaked rather than
+closed, so the state should own none. A leaked connection still holds the
+engine: its data path stays bound, and `runtime::shutdown` still counts it. A
+call handed to a thread of the function's own is not caught. An error the
+function returns, or a panic, fails the query with its message, and the process
+and its connections keep working; a build with `panic = "abort"` aborts on the
+panic instead. The state is used again after a panic, so whatever it mutates has
+to stay consistent through one.
+
+**The registry is process-wide**, unlike DuckDB's per-connection functions. A
+function registered through one connection is callable from every connection,
+including ones opened later, and stays registered after the last one closes,
+until `drop_scalar_function(name)`, which takes no connection. A query already
+using a dropped function finishes with it, and the function's state is dropped
+once nothing uses it.
+
+**Engine.** This needs chdb-core v26.11.2-rc.3 or newer, the first release with
+`chdb_create_scalar_function`. The build reads the ABI from the header, so
+against an older engine the crate still builds and everything else works,
+while registration returns `Error::ScalarFunctionsUnavailable`.
 
 ## Durable Objects
 

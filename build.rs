@@ -6,12 +6,13 @@ use std::process::Command;
 /// The engine this crate is developed against, used when no libchdb is already
 /// present. Keep it on its own line and in step with CHDB_ENGINE_PIN in
 /// update_libchdb.sh: the release check greps for both when it proposes a bump.
-const CHDB_ENGINE_PIN: &str = "v26.11.1";
+const CHDB_ENGINE_PIN: &str = "v26.11.2-rc.3";
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(direct_arrow_insert)");
     println!("cargo::rustc-check-cfg=cfg(has_chdb_version)");
     println!("cargo::rustc-check-cfg=cfg(has_durable_abi)");
+    println!("cargo::rustc-check-cfg=cfg(has_scalar_function_abi)");
 
     if env::var("DOCS_RS").is_ok() {
         // docs.rs cannot download or link libchdb. Generate the declarations
@@ -20,7 +21,7 @@ fn main() {
         // checks the header's version against the pin.
         // This also keeps the public API visible in rustdoc without passing a
         // docsrs cfg to every dependency.
-        let header = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/chdb-ffi-v26.11.1.h");
+        let header = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/chdb-ffi-v26.11.2-rc.3.h");
         let expected = format!(
             "#define CHDB_VERSION \"{}\"",
             CHDB_ENGINE_PIN.trim_start_matches('v')
@@ -642,6 +643,10 @@ const DURABLE_ABI: [&str; 3] = [
     "chdb_classify_query_n",
 ];
 
+/// The two entry points of the scalar function ABI, which arrived together in
+/// chdb-core v26.11.2-rc.3. `src/scalar_function.rs` binds them.
+const SCALAR_FUNCTION_ABI: [&str; 2] = ["chdb_create_scalar_function", "chdb_drop_scalar_function"];
+
 fn setup_link_paths(lib_path: &Path, header_path: &Path, out_dir: &Path) {
     let lib_dir = lib_path.parent().unwrap_or(Path::new("."));
 
@@ -695,6 +700,17 @@ fn setup_link_paths(lib_path: &Path, header_path: &Path, out_dir: &Path) {
         .all(|symbol| header_declares(header_path, symbol))
     {
         println!("cargo:rustc-cfg=has_durable_abi");
+    }
+
+    // Without the scalar function ABI the registration API still compiles, and
+    // reports Error::ScalarFunctionsUnavailable instead of calling a symbol the
+    // library does not export: an engine installed before v26.11.2-rc.3 keeps
+    // building and running everything else.
+    if SCALAR_FUNCTION_ABI
+        .iter()
+        .all(|symbol| header_declares(header_path, symbol))
+    {
+        println!("cargo:rustc-cfg=has_scalar_function_abi");
     }
 
     println!("cargo:rerun-if-changed=wrapper.h");

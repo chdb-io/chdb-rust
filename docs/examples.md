@@ -17,6 +17,7 @@ This document provides simple and easy-to-follow examples for using chdb-rust, a
 11. [Streaming INSERT](#streaming-insert)
 12. [One-Shot Arrow Export](#one-shot-arrow-export)
 13. [Runtime Control](#runtime-control)
+14. [Scalar Functions](#scalar-functions)
 
 ## Basic Setup
 
@@ -27,7 +28,7 @@ First, add `chdb-rust` to your `Cargo.toml`:
 chdb-rust = "2.2"
 ```
 
-By default, the build downloads the matching `chdb-core v26.11.1` library and header. See the main README if you prefer to provide a matching `libchdb` yourself.
+By default, the build downloads the matching `chdb-core v26.11.2-rc.3` library and header. See the main README if you prefer to provide a matching `libchdb` yourself.
 
 ## Stateless Queries
 
@@ -658,6 +659,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Call `shutdown` before a host teardown sequence of its own — global destructors, a finalizing language runtime, a sanitizer exit handler. A plain exit needs care too: exiting with a connection still open while MergeTree merges run in the background can crash the process on its way out. Drop every connection before the process exits, and call `shutdown` after the last one is gone. `std::process::exit` runs no destructors, and a connection held in a `static` is never dropped. Once `shutdown` succeeds, no further connection can be opened in this process.
 
 See `examples/16_runtime.rs` for a runnable program.
+
+## Scalar Functions
+
+A Rust function can be called from SQL. A closure registered with
+`register_row_function` gets each row's arguments as `Value`s; a type
+implementing `VArrowScalar`, the shape of duckdb-rs's trait, gets a whole batch
+as an Arrow `RecordBatch` and returns one array. Signatures name ClickHouse
+types, and chDB checks them at registration.
+
+```rust
+use chdb_rust::connection::Connection;
+use chdb_rust::format::OutputFormat;
+use chdb_rust::scalar_function::{drop_scalar_function, ScalarFunctionSignature, Value};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let conn = Connection::open_in_memory()?;
+    conn.register_row_function(
+        "is_missing",
+        ScalarFunctionSignature::exact(&["String"], "Bool").with_special_null_handling(true),
+        |args| Ok(Value::from(args[0].is_null())),
+    )?;
+
+    let result = conn.query(
+        "SELECT is_missing(if(number = 1, NULL, 'x')) FROM numbers(3)",
+        OutputFormat::CSV,
+    )?;
+    assert_eq!(result.data_utf8_lossy(), "false\ntrue\nfalse\n");
+
+    // Functions belong to the process rather than the connection.
+    drop_scalar_function("is_missing")?;
+    Ok(())
+}
+```
+
+chDB calls a function from several of its own threads at once, and the
+function must not call back into chDB. The registry is process-wide: a function
+registered through one connection is visible to all of them and outlives them,
+until `drop_scalar_function`. It needs chdb-core v26.11.2-rc.3 or newer. See the
+[README](../README.md#scalar-functions) for the type mapping and the NULL,
+volatility and binary-string options, and run
+`cargo run --example 17_scalar_function`.
 
 ## Additional Resources
 

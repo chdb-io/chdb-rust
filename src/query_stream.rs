@@ -117,6 +117,7 @@ impl<'a> QueryStream<'a> {
         sql: &str,
         format: OutputFormat,
     ) -> Result<*mut bindings::chdb_result> {
+        crate::callback::refuse_inside("chdb_stream_query_n")?;
         let format = format.as_str();
         // chdb_stream_query_n takes pointer + length for both strings, so
         // neither has to be NUL-terminated. It returns an owned streaming
@@ -162,6 +163,7 @@ impl<'a> QueryStream<'a> {
         format: OutputFormat,
         params: impl Into<QueryParams>,
     ) -> Result<*mut bindings::chdb_result> {
+        crate::callback::refuse_inside("chdb_stream_query_with_params_n")?;
         let format = format.as_str();
         let encoded = EncodedParams::encode(params)?;
 
@@ -228,7 +230,10 @@ impl<'a> QueryStream<'a> {
     /// Returns an error if:
     /// - The underlying fetch call fails
     /// - A chunk contains a query error
+    /// - It is called inside a scalar function, which must not call back into
+    ///   chDB: [`Error::CalledFromScalarFunction`], leaving the stream as it was
     pub fn next_chunk(&mut self) -> Result<Option<QueryResult>> {
+        crate::callback::refuse_inside("chdb_stream_fetch_result")?;
         if self.finished || self.stream.is_null() {
             return Ok(None);
         }
@@ -264,8 +269,13 @@ impl<'a> QueryStream<'a> {
     ///
     /// This is called automatically when the stream is dropped. Call this explicitly to
     /// stop early without waiting for the stream to be dropped.
+    ///
+    /// Inside a scalar function, which must not call back into chDB, this
+    /// cannot say so and does nothing: the stream stays open for a cancel or a
+    /// drop outside it. Dropped inside one, the stream is leaked rather than
+    /// cancelled.
     pub fn cancel(&mut self) {
-        if self.stream.is_null() {
+        if self.stream.is_null() || crate::callback::inside_function() {
             return;
         }
 
