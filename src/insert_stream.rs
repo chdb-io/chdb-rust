@@ -13,6 +13,11 @@
 //! by a null return. The handle must be destroyed on every path, including
 //! error paths, and neither finishing nor cancelling frees it. [`Drop`] handles
 //! the paths [`InsertStream::finish`] and [`InsertStream::cancel`] do not.
+//!
+//! The one exception is a stream finished, cancelled or dropped inside a scalar
+//! function, which must not call back into chDB: it is leaked rather than
+//! cancelled. Its connection then refuses other statements until it is
+//! closed, which chDB still allows.
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -199,8 +204,11 @@ impl<'a> InsertStream<'a> {
     /// # Errors
     ///
     /// Returns [`Error::QueryError`] if the stream has already failed — a
-    /// malformed row in an earlier chunk, for instance — or was finalised.
+    /// malformed row in an earlier chunk, for instance — or was finalised, and
+    /// [`Error::CalledFromScalarFunction`] inside a scalar function, leaving
+    /// the stream as it was.
     pub fn append(&mut self, data: &[u8]) -> Result<()> {
+        crate::callback::refuse_inside("chdb_stream_append")?;
         self.flush_pending()?;
         self.send(data)
     }
@@ -243,8 +251,11 @@ impl<'a> InsertStream<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::QueryError`] if the engine rejected any of the data.
+    /// Returns [`Error::QueryError`] if the engine rejected any of the data,
+    /// and [`Error::CalledFromScalarFunction`] inside a scalar function, which
+    /// leaks the stream uncommitted.
     pub fn finish(mut self) -> Result<WriteStats> {
+        crate::callback::refuse_inside("chdb_stream_done")?;
         // If this fails `done` stays false, so Drop cancels the stream.
         self.flush_pending()?;
         self.done = true;
@@ -268,7 +279,12 @@ impl<'a> InsertStream<'a> {
     /// Abort without committing.
     ///
     /// ClickHouse-default semantics: no rollback of anything already flushed.
+    /// Inside a scalar function, which must not call back into chDB, the
+    /// stream is leaked uncommitted instead.
     pub fn cancel(mut self) {
+        if crate::callback::inside_function() {
+            return;
+        }
         self.done = true;
         // Wraps chdb_stream_cancel_insert. Does not free the handle.
         unsafe { bindings::chdb_stream_cancel_insert(self.handle) };
@@ -277,6 +293,11 @@ impl<'a> InsertStream<'a> {
 
 impl Drop for InsertStream<'_> {
     fn drop(&mut self) {
+        // Inside a scalar function chDB must not be called, and a drop cannot
+        // refuse: leaking the stream is the one thing left that is safe.
+        if crate::callback::inside_function() {
+            return;
+        }
         if !self.done {
             // Wraps chdb_stream_cancel_insert. An unfinished stream is
             // abandoned, not committed.
@@ -299,9 +320,12 @@ impl Drop for InsertStream<'_> {
 ///
 /// Errors are surfaced as
 /// [`std::io::ErrorKind::Other`] carrying the engine's message, because that is
-/// the only shape `io::Write` has for them.
+/// the only shape `io::Write` has for them. Inside a scalar function `write`
+/// and `flush` are refused as [`InsertStream::append`] is, whether or not they
+/// would have reached the engine, and buffer nothing.
 impl std::io::Write for InsertStream<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        crate::callback::refuse_inside("chdb_stream_append").map_err(io_err)?;
         if self.pending.len() + buf.len() > self.write_buffer {
             self.flush_pending().map_err(io_err)?;
         }
@@ -320,6 +344,7 @@ impl std::io::Write for InsertStream<'_> {
     /// Sends anything buffered to the engine. [`InsertStream::finish`] does
     /// this too, so calling it is only needed to surface errors early.
     fn flush(&mut self) -> std::io::Result<()> {
+        crate::callback::refuse_inside("chdb_stream_append").map_err(io_err)?;
         self.flush_pending().map_err(io_err)
     }
 }

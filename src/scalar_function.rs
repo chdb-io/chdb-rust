@@ -70,11 +70,13 @@
 //! which chDB runs on any thread once the function is dropped and no query
 //! uses it: a query on the connection whose query is running the function
 //! waits for that query, which waits for the function. On such a thread,
-//! connecting, running a statement, registering or dropping anything and
-//! shutting down through this crate return
+//! connecting, running a statement, going on with a stream or an insert,
+//! registering or dropping anything and shutting down through this crate
+//! return
 //! [`Error::CalledFromScalarFunction`](crate::error::Error::CalledFromScalarFunction)
-//! rather than wait. Nor may the state own a [`Connection`], since dropping
-//! one closes it.
+//! rather than wait. A cancel, which cannot say so, does nothing there, and a
+//! [`Connection`], stream or insert dropped there is leaked rather than
+//! closed, so the state should own none.
 //!
 //! An error the function returns, or a panic, fails the query with its message
 //! and leaves the process and the connection usable. That takes unwinding: a

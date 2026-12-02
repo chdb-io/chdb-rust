@@ -106,6 +106,14 @@ required-features = ["arrow"]
 name = "scalar_function"
 required-features = ["arrow"]
 
+[[test]]
+name = "scalar_function_destroy"
+required-features = ["arrow"]
+
+[[test]]
+name = "scalar_function_destroy_durable"
+required-features = ["arrow", "durable"]
+
 # Its own runner: each case has to be its own process so that the exit code, the
 # exact stdout and a per-case wall-clock limit can all be checked, none of which
 # libtest exposes.

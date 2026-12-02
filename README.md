@@ -437,13 +437,19 @@ own threads at once, so `VArrowScalar::State` and a row closure are
 `Send + Sync`. A function must not call back into chDB, which a query on the
 connection running it would wait for forever, and neither may its state's
 `Drop`, which chDB runs on any thread once the function is dropped and no query
-uses it, so the state must not own a `Connection` either. On such a thread,
-connecting, running a statement, registering or dropping anything and shutting
-down through this crate return `Error::CalledFromScalarFunction` instead of
-hanging; a call handed to a thread of the function's own is not caught. An error the function returns, or a panic, fails the query
-with its message, and the process and its connections keep working; a build
-with `panic = "abort"` aborts on the panic instead. The state is used again
-after a panic, so whatever it mutates has to stay consistent through one.
+uses it. On such a thread, connecting, running a statement, going on with a
+stream or an insert (`next_chunk`, `next_batch`, `append`, `finish`, and
+`io::Write` on an insert), registering or dropping anything and shutting down
+through this crate return `Error::CalledFromScalarFunction` instead of hanging.
+A cancel cannot report that, so there it does nothing and leaves the stream for
+later, and a connection, stream or insert dropped there is leaked rather than
+closed, so the state should own none. A leaked connection still holds the
+engine: its data path stays bound, and `runtime::shutdown` still counts it. A
+call handed to a thread of the function's own is not caught. An error the
+function returns, or a panic, fails the query with its message, and the process
+and its connections keep working; a build with `panic = "abort"` aborts on the
+panic instead. The state is used again after a panic, so whatever it mutates has
+to stay consistent through one.
 
 **The registry is process-wide**, unlike DuckDB's per-connection functions. A
 function registered through one connection is callable from every connection,

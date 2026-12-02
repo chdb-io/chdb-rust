@@ -33,6 +33,11 @@ use crate::{bindings, registry, CHDB_PROGRAM_NAME};
 /// However, the underlying chDB library may have limitations on concurrent access.
 /// It's recommended to use one connection per thread or implement proper synchronization.
 ///
+/// Dropped inside a scalar function, or with the state chDB destroys, which
+/// must not call back into chDB, a connection is leaked rather than closed.
+/// It keeps its claim on the engine, which still holds it, so
+/// [`runtime::shutdown`](crate::runtime::shutdown) goes on counting it.
+///
 /// # Examples
 ///
 /// ```no_run
@@ -52,8 +57,9 @@ pub struct Connection {
     // Pointer to chdb_connection (which is *mut chdb_connection_)
     inner: *mut bindings::chdb_connection,
     /// Holds this connection's claim on the process-wide engine. Dropping it
-    /// lets a later connection bind a different data path.
-    slot: registry::Slot,
+    /// lets a later connection bind a different data path. `None` only once a
+    /// drop has leaked it with the connection.
+    slot: Option<registry::Slot>,
 }
 
 // Safety: Connection is safe to send between threads
@@ -117,7 +123,7 @@ impl Connection {
 
         Ok(Self {
             inner: conn_ptr,
-            slot,
+            slot: Some(slot),
         })
     }
 
@@ -881,12 +887,21 @@ impl Connection {
     /// The removal happens while the engine record is locked, so a connection
     /// cannot attach to the path in between and lose its data.
     pub(crate) fn remove_dir_on_last(&mut self, dir: std::path::PathBuf) {
-        self.slot.remove_on_last(dir);
+        if let Some(slot) = self.slot.as_mut() {
+            slot.remove_on_last(dir);
+        }
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        // Inside a scalar function chDB must not be called, and a drop cannot
+        // refuse. The connection is leaked, and its slot with it: the engine
+        // still holds the connection, and its path, directory included.
+        if crate::callback::inside_function() {
+            std::mem::forget(self.slot.take());
+            return;
+        }
         if !self.inner.is_null() {
             unsafe { bindings::chdb_close_conn(self.inner) };
         }

@@ -88,8 +88,10 @@ pub enum Error {
     /// inside another chDB call. Neither may call back into chDB: a query on
     /// the connection running the outer query waits for it, and it waits for
     /// the function. The engine cannot report that — it stops — so on such a
-    /// thread this crate refuses to connect, run a statement, register or drop
-    /// anything, or shut down. `call` names the C function that was refused.
+    /// thread this crate refuses to connect, run a statement, go on with a
+    /// stream or an insert, register or drop anything, or shut down. A cancel
+    /// or a drop cannot refuse: there it leaves the stream alone, or leaks what
+    /// it would have closed. `call` names the C function that was refused.
     #[error("{call} was called from inside a scalar function, which must not call back into chDB")]
     CalledFromScalarFunction {
         /// The chDB C function that was refused.

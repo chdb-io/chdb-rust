@@ -6,8 +6,15 @@
 //! connection whose query is running the function waits for that query, which
 //! waits for the function, and the engine reports nothing: it stops. So the
 //! thread is marked while the function or its destructor runs, and on a marked
-//! thread this crate refuses to connect, run a statement, register or drop
-//! anything, or shut the engine down.
+//! thread this crate refuses to connect, run a statement, go on with a stream
+//! or an insert, register or drop anything, or shut the engine down.
+//!
+//! A cancel or a drop cannot refuse. A cancel does nothing on a marked thread,
+//! leaving the stream for a later one, and a connection, stream or insert
+//! dropped there is leaked rather than closed, as an Arrow registration whose
+//! unregister fails leaks its source. Measured against v26.11.2-rc.3, chDB
+//! still closes a connection whose stream or insert was leaked, and until then
+//! a connection with an insert left open refuses other statements.
 //!
 //! That covers what can be seen from here. A function that hands the call to
 //! a thread of its own is not caught.
@@ -47,10 +54,16 @@ impl Drop for Scope {
     }
 }
 
+/// Whether the current thread is running a scalar function or dropping its
+/// state. For the paths that cannot return an error: a cancel or a drop.
+pub(crate) fn inside_function() -> bool {
+    INSIDE.try_with(Cell::get).unwrap_or(false)
+}
+
 /// Refuses `call`, the chDB function about to be called, on a thread that is
 /// running a scalar function.
 pub(crate) fn refuse_inside(call: &'static str) -> Result<()> {
-    if INSIDE.try_with(Cell::get).unwrap_or(false) {
+    if inside_function() {
         return Err(Error::CalledFromScalarFunction { call });
     }
     Ok(())
@@ -229,5 +242,102 @@ mod tests {
                 .data_utf8_lossy(),
             "1\n"
         );
+    }
+
+    #[test]
+    fn going_on_with_a_stream_or_an_insert_is_refused_inside_a_function() {
+        use std::io::Write;
+
+        use crate::connection::Connection;
+        use crate::format::{InputFormat, OutputFormat};
+
+        let sql = "SELECT number FROM numbers(10) SETTINGS max_block_size = 1";
+        let (mut text, mut arrow, mut writer) = (
+            Connection::open_in_memory().unwrap(),
+            Connection::open_in_memory().unwrap(),
+            Connection::open_in_memory().unwrap(),
+        );
+        writer
+            .query(
+                "CREATE TABLE rs_refused_rows (x Int64) ENGINE = Memory",
+                OutputFormat::CSV,
+            )
+            .unwrap();
+        let mut chunks = text.query_stream(sql, OutputFormat::CSV).unwrap();
+        let mut batches = arrow.query_stream_arrow(sql).unwrap();
+        let mut rows = writer
+            .insert_stream("INSERT INTO rs_refused_rows", InputFormat::CSV)
+            .unwrap();
+
+        let inside = Scope::enter();
+        refused(chunks.next_chunk(), "chdb_stream_fetch_result");
+        refused(chunks.next().expect("an item"), "chdb_stream_fetch_result");
+        refused(batches.next_batch(), "chdb_stream_fetch_arrow");
+        refused(batches.next().expect("an item"), "chdb_stream_fetch_arrow");
+        refused(rows.append(b"1\n"), "chdb_stream_append");
+        // io::Write has room for a message only, and buffers nothing refused.
+        for result in [rows.write(b"2\n").map(drop), rows.flush()] {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("chdb_stream_append was called from inside a scalar function"),
+                "{err}"
+            );
+        }
+        // A cancel cannot refuse, so it leaves the stream alone.
+        chunks.cancel();
+        batches.cancel();
+        drop(inside);
+
+        // Each goes on where it was, as if nothing had been asked of it.
+        assert!(chunks.next_chunk().unwrap().is_some());
+        assert!(batches.next_batch().unwrap().is_some());
+        rows.append(b"3\n").unwrap();
+        assert_eq!(rows.finish().unwrap().rows_written, 1);
+    }
+
+    #[test]
+    fn an_insert_finished_cancelled_or_dropped_inside_a_function_is_left_open() {
+        use crate::connection::Connection;
+        use crate::format::{InputFormat, OutputFormat};
+
+        let check = Connection::open_in_memory().unwrap();
+        check
+            .query(
+                "CREATE TABLE rs_left_open (x Int64) ENGINE = Memory",
+                OutputFormat::CSV,
+            )
+            .unwrap();
+        for how in ["finish", "cancel", "drop"] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let mut rows = conn
+                .insert_stream("INSERT INTO rs_left_open", InputFormat::CSV)
+                .unwrap();
+            rows.append(b"1\n").unwrap();
+            {
+                let _inside = Scope::enter();
+                match how {
+                    "finish" => refused(rows.finish(), "chdb_stream_done"),
+                    "cancel" => rows.cancel(),
+                    _ => drop(rows),
+                }
+            }
+            // Leaked, not cancelled: the engine still has the insert open on
+            // the connection, and nothing was committed.
+            let err = conn.query("SELECT 1", OutputFormat::CSV).unwrap_err();
+            assert!(
+                err.to_string().contains("streaming insert is active"),
+                "{how}: {err}"
+            );
+            assert_eq!(
+                check
+                    .query("SELECT count() FROM rs_left_open", OutputFormat::CSV)
+                    .unwrap()
+                    .data_utf8_lossy(),
+                "0\n",
+                "{how}"
+            );
+            // chDB still lets the connection close here, insert and all.
+        }
     }
 }

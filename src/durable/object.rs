@@ -1055,6 +1055,11 @@ impl Core {
             return Ok(());
         }
         let closed = lock(&self.engine).close();
+        // Dropped inside a scalar function, the engine's connection is leaked
+        // rather than closed, and its directory has to stay under it.
+        if crate::callback::inside_function() {
+            return closed;
+        }
         let removed = fs::remove_dir_all(&self.scratch.root).map_err(|e| {
             backend_err(
                 e,
