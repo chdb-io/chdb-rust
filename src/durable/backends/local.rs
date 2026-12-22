@@ -39,6 +39,19 @@
 //! Version numbers only ever move forward, because creating version N+1 requires
 //! having read version N, which requires the symlink to already point at it.
 //!
+//! # On Windows
+//!
+//! A symlink takes administrator rights or Developer Mode there, so `head.json`
+//! is a hard link to the current version file instead. It does not say which
+//! version that is; the chain does, and the current version is the highest one
+//! in it. So a writer that dies between creating a version and moving
+//! `head.json` has published it already, and `head.json` catches up with the
+//! next replace. It is there for readers that only understand plain files.
+//!
+//! A directory written on Windows can be read but not written on POSIX, where
+//! its `head.json` looks like a plain file nobody has adopted and version 1 is
+//! already taken.
+//!
 //! # Reading what another binding wrote
 //!
 //! An object produced elsewhere has a plain `head.json` file and no version
@@ -64,6 +77,8 @@ use std::path::{Path, PathBuf};
 use crate::durable::backend::{Backend, PutOutcome, ReplaceOutcome, Tagged};
 use crate::durable::digest::{digest_of, Digest};
 use crate::durable::errors::{backend_err, err, Category, Error, Result};
+#[cfg(windows)]
+use crate::durable::keys::is_plain_windows_name;
 use crate::durable::keys::{is_valid_object_key, uuid8, HEAD_KEY};
 
 /// Where the mutable key's version chain lives, relative to the object prefix.
@@ -107,7 +122,27 @@ impl LocalBackend {
                 format!("durable: refusing to resolve invalid key {key:?}"),
             ));
         }
+        #[cfg(windows)]
+        if !key.split('/').all(is_plain_windows_name) {
+            return Err(err(
+                Category::Backend,
+                format!("durable: {key:?} is not a file name on Windows"),
+            ));
+        }
         Ok(self.root.join(key))
+    }
+
+    /// Where to read a key: the key itself, except on Windows for a head with a
+    /// version chain.
+    fn read_path_for(&self, key: &str) -> Result<PathBuf> {
+        let path = self.path_for(key)?;
+        #[cfg(windows)]
+        if key == HEAD_KEY {
+            if let Some(version) = self.current_version() {
+                return Ok(self.version_path(version));
+            }
+        }
+        Ok(path)
     }
 
     fn versions_dir(&self) -> PathBuf {
@@ -119,6 +154,7 @@ impl LocalBackend {
     }
 
     /// Which version the head symlink names, if it is a chain at all.
+    #[cfg(not(windows))]
     fn current_version(&self) -> Option<u64> {
         let target = fs::read_link(self.root.join(HEAD_KEY)).ok()?;
         let target = target.to_str()?;
@@ -127,6 +163,22 @@ impl LocalBackend {
             .strip_prefix('/')?
             .strip_suffix(".json")?;
         number.parse().ok()
+    }
+
+    /// The highest version in the chain, if there is a chain at all.
+    ///
+    /// A chain that cannot be listed counts as none. `head.json` then answers
+    /// with a content digest as its ETag, and a replace against that fails:
+    /// version 1 exists.
+    #[cfg(windows)]
+    fn current_version(&self) -> Option<u64> {
+        let versions = fs::read_dir(self.versions_dir()).ok()?;
+        versions
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                name.to_str()?.strip_suffix(".json")?.parse().ok()
+            })
+            .max()
     }
 
     /// Which version a replace against `etag` would create, or `None` when the
@@ -152,6 +204,7 @@ impl LocalBackend {
     }
 
     /// Swaps the head symlink to name one version, atomically.
+    #[cfg(not(windows))]
     fn point_head_at(&self, version: u64) -> std::io::Result<()> {
         let tmp = self.root.join(TMP_DIR);
         fs::create_dir_all(&tmp)?;
@@ -164,6 +217,28 @@ impl LocalBackend {
         }
         sync_dir(&self.root);
         Ok(())
+    }
+
+    /// Makes `head.json` a hard link to one version, or to a newer one.
+    #[cfg(windows)]
+    fn point_head_at(&self, mut version: u64) -> std::io::Result<()> {
+        let tmp = self.root.join(TMP_DIR);
+        fs::create_dir_all(&tmp)?;
+        loop {
+            let link = tmp.join(format!("head-{}.link", uuid8()));
+            fs::hard_link(self.version_path(version), &link)?;
+            let renamed = rename_over(&link, &self.root.join(HEAD_KEY));
+            // Also after a success: renaming one link of a file over another
+            // may leave both.
+            let _ = fs::remove_file(&link);
+            renamed?;
+            // The version was current before this got to the rename, so another
+            // writer may have replaced it and moved head.json first.
+            match self.current_version() {
+                Some(latest) if latest > version => version = latest,
+                _ => return Ok(()),
+            }
+        }
     }
 
     /// Writes content to a unique scratch file, flushed, and returns its path.
@@ -218,12 +293,35 @@ fn digest_etag(digest: &Digest) -> String {
     format!("sha256:{}", digest.sha256)
 }
 
+/// Renames over a file that another process, such as a virus scanner, may hold
+/// open for a moment.
+#[cfg(windows)]
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut pauses = [1, 5, 20, 50, 100, 200].into_iter();
+    loop {
+        match (fs::rename(from, to), pauses.next()) {
+            (Err(e), Some(pause))
+                if matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(pause));
+            }
+            (result, _) => return result,
+        }
+    }
+}
+
 /// Flushes a directory entry, so a name this backend created survives power
 /// loss.
 ///
 /// Best effort by design: some filesystems refuse `fsync` on a directory, and
-/// that is not a reason to fail a publish whose data is already flushed. The
-/// name may just be less durable than the bytes.
+/// Windows does not open one as a file. That is not a reason to fail a publish
+/// whose data is already flushed. The name may just be less durable than the
+/// bytes.
 fn sync_dir(dir: &Path) {
     let _ = File::open(dir).and_then(|handle| handle.sync_all());
 }
@@ -234,7 +332,7 @@ impl Backend for LocalBackend {
     }
 
     fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let path = self.path_for(key)?;
+        let path = self.read_path_for(key)?;
         match fs::read(&path) {
             Ok(data) => Ok(Some(data)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -273,7 +371,7 @@ impl Backend for LocalBackend {
     }
 
     fn open_reader(&self, key: &str) -> Result<Option<Box<dyn Read + Send>>> {
-        let path = self.path_for(key)?;
+        let path = self.read_path_for(key)?;
         match File::open(&path) {
             Ok(file) => Ok(Some(Box::new(file))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -344,7 +442,8 @@ impl Backend for LocalBackend {
             // reader still sees the previous head, and another writer holding
             // the previous ETag will fail to create this same version — so the
             // compare-and-swap has been won but not published, which is exactly
-            // what ambiguous means.
+            // what ambiguous means. On Windows it is published, and the read
+            // that settles an ambiguous answer finds it.
             return Ok(ReplaceOutcome::Ambiguous);
         }
         Ok(ReplaceOutcome::Done {
@@ -429,10 +528,77 @@ mod test {
     }
 
     #[test]
+    fn racing_writers_lose_no_update() -> Result<()> {
+        const WRITERS: u64 = 4;
+        const REPLACES: u64 = 10;
+        let tmp = tempdir();
+        let backend = backend(tmp.path());
+        backend.put_bytes_if_absent(HEAD_KEY, b"0")?;
+
+        std::thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| {
+                    let mut done = 0;
+                    while done < REPLACES {
+                        let head = backend.get_bytes_with_etag(HEAD_KEY).unwrap().unwrap();
+                        let count: u64 = String::from_utf8(head.data).unwrap().parse().unwrap();
+                        let next = (count + 1).to_string();
+                        match backend.replace_if_match(HEAD_KEY, next.as_bytes(), &head.etag) {
+                            Ok(ReplaceOutcome::Done { .. }) => done += 1,
+                            Ok(ReplaceOutcome::NotMatched) => {}
+                            other => panic!("a race is won or lost, got {other:?}"),
+                        }
+                    }
+                });
+            }
+        });
+
+        let total = (WRITERS * REPLACES).to_string();
+        let head = backend.get_bytes_with_etag(HEAD_KEY)?.expect("a head");
+        assert_eq!(head.data, total.as_bytes());
+        assert_eq!(head.etag, format!("v{total}"));
+        assert_eq!(
+            fs::read(backend.root.join(HEAD_KEY)).unwrap(),
+            total.as_bytes(),
+            "head.json is the last version for a reader of plain files too"
+        );
+        Ok(())
+    }
+
+    /// What a writer leaves that dies before it has moved `head.json`.
+    #[cfg(windows)]
+    #[test]
+    fn a_version_head_json_is_behind_is_the_current_one() -> Result<()> {
+        let tmp = tempdir();
+        let backend = backend(tmp.path());
+        backend.put_bytes_if_absent(HEAD_KEY, b"cold")?;
+        let cold = backend.get_bytes_with_etag(HEAD_KEY)?.expect("a head");
+        backend.replace_if_match(HEAD_KEY, b"one", &cold.etag)?;
+        fs::write(backend.version_path(2), b"two").unwrap();
+
+        assert_eq!(backend.get_bytes(HEAD_KEY)?.as_deref(), Some(&b"two"[..]));
+        let head = backend.get_bytes_with_etag(HEAD_KEY)?.expect("a head");
+        assert_eq!((&head.data[..], &head.etag[..]), (&b"two"[..], "v2"));
+
+        backend.replace_if_match(HEAD_KEY, b"three", &head.etag)?;
+        assert_eq!(fs::read(backend.root.join(HEAD_KEY)).unwrap(), b"three");
+        Ok(())
+    }
+
+    #[test]
     fn a_key_out_of_an_untrusted_head_cannot_leave_the_object() {
         let tmp = tempdir();
         let backend = backend(tmp.path());
-        for key in ["../escape", "/etc/passwd", "wal/../../escape"] {
+        let mut keys = vec!["../escape", "/etc/passwd", "wal/../../escape"];
+        if cfg!(windows) {
+            keys.extend([
+                "C:/escape",
+                "C:escape",
+                "wal/1.jsonl:stream",
+                "wal./1.jsonl",
+            ]);
+        }
+        for key in keys {
             let error = backend.get_bytes(key).expect_err("a traversal is refused");
             assert_eq!(error.category(), Category::Backend, "{key}");
         }
