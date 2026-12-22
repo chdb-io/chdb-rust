@@ -53,6 +53,13 @@ case "$(uname -s)" in
             PLATFORM="macos-x86_64-libchdb.tar.gz"
         fi
         ;;
+    MINGW*|MSYS*|CYGWIN*)
+        PLATFORM="windows-x86_64-libchdb.tar.gz"
+        if [[ "$1" == "--global" ]]; then
+            echo "Windows has no system directory for libraries: use --local, and put libchdb.dll next to your program or on PATH. Aborting." >&2
+            exit 1
+        fi
+        ;;
     *)
         echo "Unsupported platform"
         exit 1
@@ -73,7 +80,9 @@ if ! download_and_extract "$DOWNLOAD_URL"; then
     exit 1
 fi
 
-chmod +x libchdb.so
+if [[ "$PLATFORM" != windows-* ]]; then
+    chmod +x libchdb.so
+fi
 rm -f chdb.hpp
 
 if [[ "$1" == "--global" ]]; then

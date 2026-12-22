@@ -39,6 +39,7 @@ fn main() {
     }
 
     emit_test_macos_floor();
+    refuse_unsupported_windows_builds();
 
     let out_dir = env::var("OUT_DIR").unwrap();
     let out_path = PathBuf::from(&out_dir);
@@ -164,6 +165,25 @@ fn emit_test_macos_floor() {
     }
 }
 
+/// Stops a Windows build that no chdb-core artifact can serve, before the search
+/// for one fails with a less helpful message.
+fn refuse_unsupported_windows_builds() {
+    let (os, arch) = target_platform();
+    if os != "windows" {
+        return;
+    }
+    if arch != "x86_64" {
+        println!(
+            "cargo:warning=chdb-core has an engine only for x86_64 on Windows, not for {arch}"
+        );
+        std::process::exit(1);
+    }
+    if is_static() {
+        println!("cargo:warning=chdb-core has no static library for Windows; build without the `static` feature");
+        std::process::exit(1);
+    }
+}
+
 /// Whether the enabled features ask rustc to link the engine statically.
 ///
 /// Every place that has to name a file on disk goes through this and
@@ -185,11 +205,20 @@ fn is_static() -> bool {
 /// does not search that name, so accepting it would turn "no engine here" into a
 /// missing-library link error further along.
 ///
+/// On Windows it is the import library, one for each toolchain; [`stage_dll`]
+/// takes care of `libchdb.dll` itself.
+///
 /// Keyed on the target rather than the host: which linker sees `-lchdb` is a
 /// property of what is being built, not of what is building it.
 fn lib_file_names() -> &'static [&'static str] {
     if is_static() {
         &["libchdb.a"]
+    } else if target_platform().0 == "windows" {
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            &["chdb.lib"]
+        } else {
+            &["libchdb.dll.a"]
+        }
     } else if target_platform().0 == "macos" {
         &["libchdb.so", "libchdb.dylib"]
     } else {
@@ -356,6 +385,12 @@ fn find_existing_libchdb() -> Option<(PathBuf, PathBuf)> {
         }
     }
 
+    // Not a system location on Windows, where it is a directory of the current
+    // drive that any user may create.
+    if cfg!(windows) {
+        return None;
+    }
+
     // Check system installation
     let system_lib_path = Path::new("/usr/local/lib");
     let system_header_path = Path::new("/usr/local/include/chdb.h");
@@ -404,8 +439,11 @@ fn engine_cache_root() -> Option<PathBuf> {
         return Some(dir);
     }
 
-    // Two paths are not worth a build dependency: build dependencies are
+    // Three paths are not worth a build dependency: build dependencies are
     // compiled before anything else in the graph.
+    if cfg!(windows) {
+        return Some(env_dir("LOCALAPPDATA")?.join("chdb-rust"));
+    }
     let home = env_dir("HOME")?;
     Some(if cfg!(target_os = "macos") {
         home.join("Library/Caches/chdb-rust")
@@ -477,7 +515,7 @@ fn cached_engine(
         return Err(e);
     }
 
-    match fs::rename(&staging, &entry) {
+    match rename_dir(&staging, &entry) {
         Ok(()) => {}
         Err(_) if entry.join(CACHE_STAMP).exists() => {
             let _ = fs::remove_dir_all(&staging);
@@ -490,6 +528,24 @@ fn cached_engine(
 
     println!("cargo:warning=cached the engine at {}", entry.display());
     Ok(entry)
+}
+
+/// Renames a directory that was just written.
+///
+/// Windows refuses that while a file in it is open, and a virus scanner opens
+/// every new library, so there it is worth a few more attempts: the alternative
+/// is a second download.
+fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempts = if cfg!(windows) { 40 } else { 1 };
+    loop {
+        attempts -= 1;
+        match fs::rename(from, to) {
+            Err(_) if attempts > 0 && !to.exists() => {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Unpacks the engine into a staging directory and stamps it complete.
@@ -526,11 +582,14 @@ fn download_and_unpack(
     let temp_archive = dest.join("libchdb.tar.gz");
     let mut archive_file = fs::File::create(&temp_archive)?;
     response.copy_to(&mut archive_file)?;
+    drop(archive_file);
 
     println!("cargo:warning=Unpacking libchdb...");
     let file = fs::File::open(&temp_archive)?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     archive.unpack(dest)?;
+    // Closed first: Windows may refuse to delete an open file.
+    drop(archive);
     fs::remove_file(&temp_archive)?;
 
     if cfg!(unix) {
@@ -563,6 +622,7 @@ fn get_platform_string() -> Result<String, &'static str> {
         ("linux", "aarch64") => Ok(format!("linux-aarch64-libchdb{}", ext)),
         ("macos", "x86_64") => Ok(format!("macos-x86_64-libchdb{}", ext)),
         ("macos", "aarch64") => Ok(format!("macos-arm64-libchdb{}", ext)),
+        ("windows", "x86_64") => Ok(format!("windows-x86_64-libchdb{}", ext)),
         _ => Err("Unsupported platform"),
     }
 }
@@ -633,6 +693,44 @@ fn isolate_archive(lib_path: &Path, out_dir: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
+/// Puts `libchdb.dll` where `cargo run` and `cargo test` find it.
+///
+/// Windows has no rpath. Cargo adds the link search directories to `PATH` for
+/// the programs it runs, but only those inside the target directory, and the
+/// engine is in the cache or under `CHDB_LIB_DIR`. A program started any other
+/// way needs the DLL next to it or on `PATH`.
+fn stage_dll(lib_dir: &Path, out_dir: &Path) {
+    let dll = lib_dir.join("libchdb.dll");
+    if !dll.exists() {
+        println!(
+            "cargo:warning=no libchdb.dll in {}; programs find it only on PATH",
+            lib_dir.display()
+        );
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", dll.display());
+
+    let dir = out_dir.join("dll");
+    let staged = dir.join("libchdb.dll");
+    let result = fs::create_dir_all(&dir).and_then(|()| {
+        if staged.exists() {
+            fs::remove_file(&staged)?;
+        }
+        // A few hundred megabytes for every OUT_DIR, so copied only when the
+        // engine is on another volume.
+        fs::hard_link(&dll, &staged).or_else(|_| fs::copy(&dll, &staged).map(|_| ()))
+    });
+    if let Err(e) = result {
+        println!(
+            "cargo:warning=could not make {} available to cargo run and cargo test: {e}",
+            dll.display()
+        );
+    }
+    // After a failure too: it can mean that a program still runs from the copy
+    // that is already there.
+    println!("cargo:rustc-link-search=native={}", dir.display());
+}
+
 /// The three entry points the Durable V1 contract requires of chdb-core: a
 /// database backup, a database restore, and a statement analysis a caller can
 /// gate writes on. They arrived together in v26.7.2-rc.2, and `src/admin.rs`
@@ -671,6 +769,10 @@ fn setup_link_paths(lib_path: &Path, header_path: &Path, out_dir: &Path) {
             }
             _ => {}
         }
+    } else if target_platform().0 == "windows" {
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        println!("cargo:rustc-link-lib=chdb");
+        stage_dll(lib_dir, out_dir);
     } else {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
         println!("cargo:rustc-link-search=native=./");
@@ -724,9 +826,14 @@ fn setup_link_paths(lib_path: &Path, header_path: &Path, out_dir: &Path) {
 }
 
 fn generate_bindings(header_path: &Path, out_dir: &Path) {
-    let header_path = header_path
-        .canonicalize()
-        .unwrap_or_else(|_| header_path.to_path_buf());
+    // On Windows canonicalize() returns the `\\?\` form of a path, which is no
+    // good in an #include.
+    let header_path = if cfg!(windows) {
+        std::path::absolute(header_path)
+    } else {
+        header_path.canonicalize()
+    }
+    .unwrap_or_else(|_| header_path.to_path_buf());
     let wrapper_content = format!("#include \"{}\"", header_path.display());
     let temp_wrapper = out_dir.join("temp_wrapper.h");
     if fs::read_to_string(&temp_wrapper)
