@@ -110,6 +110,64 @@ jobs:
       env:
         RUST_BACKTRACE: full
 
+  # A job of its own: Windows has no directory to install the engine into, and
+  # each of its two toolchains links through its own import library.
+  windows:
+    needs: engine_pin
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, x86_64-pc-windows-gnu]
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RUST_BACKTRACE: full
+    steps:
+    - uses: actions/checkout@v4
+    # The toolchain for the target, not --target: with that, Cargo does not put
+    # libchdb.dll on PATH for the doc tests.
+    - name: Install Rust
+      run: |
+        rustup toolchain install stable-${{ matrix.target }} --profile minimal --component clippy
+        rustup default stable-${{ matrix.target }}
+    # Temporary: libchdb.dll from chdb-io/chdb-core#CORE_PR, until a chdb-core
+    # release has windows-x86_64-libchdb.tar.gz and the engine pin moves to it.
+    # Without this step build.rs downloads the engine.
+    - name: Download libchdb.dll from chdb-core's CI
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        id=$(gh api "repos/chdb-io/chdb-core/actions/artifacts?name=chdb-windows-x86_64-libchdb&per_page=100" \
+          --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "windows-libchdb")][0].id')
+        gh api "repos/chdb-io/chdb-core/actions/artifacts/$id/zip" > artifact.zip
+        unzip -o artifact.zip && rm artifact.zip
+        mkdir engine
+        tar -xzf windows-x86_64-libchdb.tar.gz -C engine
+        echo "CHDB_LIB_DIR=$(cygpath -w "$PWD/engine")" >> "$GITHUB_ENV"
+    # The code for Windows is behind cfg, so the clippy run on Linux does not
+    # see it.
+    - name: Check clippy
+      run: cargo clippy --all-targets --features durable-s3 -- --deny warnings
+    - name: Run tests
+      run: cargo test -- --test-threads=1
+    - name: Run the durable tests
+      run: cargo test --features durable -- --test-threads=1
+    - name: Check the S3 backend
+      run: "cargo test --features durable-s3 --lib -- --test-threads=1 durable::"
+    # Cargo puts libchdb.dll on PATH for what it runs itself. This is how a
+    # program is shipped.
+    - name: Run a program with libchdb.dll next to it
+      run: |
+        cargo build --example 01_stateless_queries
+        mkdir app
+        cp target/debug/examples/01_stateless_queries.exe app/
+        cp "$(find target -name libchdb.dll -print -quit)" app/
+        app/01_stateless_queries.exe
+
   # Static linking, built and run rather than merely compiled. Until this job
   # existed the only step that enabled the feature was a `clippy --all-features`
   # run, and clippy does not link: the archive was downloaded and nothing was
