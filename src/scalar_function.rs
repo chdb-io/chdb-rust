@@ -172,7 +172,7 @@ impl ScalarFunctionSignature {
         ]
         .into_iter()
         .filter(|&(on, _)| on)
-        .fold(0, |flags, (_, flag)| flags | flag)
+        .fold(0, |flags, (_, flag)| flags | flag) as _
     }
 }
 

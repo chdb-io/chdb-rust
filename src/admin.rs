@@ -57,7 +57,8 @@ pub enum QueryClass {
 }
 
 impl QueryClass {
-    fn from_abi(value: u32) -> Self {
+    // The ABI field is a uint32_t, while C enums are signed with MSVC.
+    fn from_abi(value: bindings::chdb_query_class) -> Self {
         match value {
             bindings::chdb_query_class_CHDB_QUERY_READ_ONLY => Self::ReadOnly,
             bindings::chdb_query_class_CHDB_QUERY_MUTATING => Self::Mutating,
@@ -258,7 +259,7 @@ impl Connection {
             struct_size: std::mem::size_of::<bindings::chdb_query_analysis_v1>() as u32,
             statement_count: 0,
             flags: 0,
-            query_class: bindings::chdb_query_class_CHDB_QUERY_UNKNOWN,
+            query_class: bindings::chdb_query_class_CHDB_QUERY_UNKNOWN as _,
         };
         let (target_ptr, target_len) = match target_database {
             Some(database) => (database.as_ptr().cast(), database.len()),
@@ -284,7 +285,7 @@ impl Connection {
             ));
         }
 
-        let class = QueryClass::from_abi(analysis.query_class);
+        let class = QueryClass::from_abi(analysis.query_class as _);
         Ok(QueryAnalysis {
             class,
             statement_count: analysis.statement_count,
@@ -305,7 +306,7 @@ impl Connection {
 }
 
 fn has_flag(flags: u32, flag: bindings::chdb_query_analysis_flag) -> bool {
-    flags & flag != 0
+    flags as bindings::chdb_query_analysis_flag & flag != 0
 }
 
 /// The path as UTF-8, refused unless it is absolute.

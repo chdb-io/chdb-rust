@@ -1314,12 +1314,9 @@ fn what_this_writer_publishes_is_what_the_frozen_layout_says() {
     let dir = object_dir(tmp.path());
     let mut published: HashMap<String, usize> = HashMap::new();
     for entry in walk(&dir) {
-        let relative = entry
-            .strip_prefix(&dir)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        let bucket = relative.split('/').next().unwrap_or_default().to_string();
+        let relative = entry.strip_prefix(&dir).unwrap();
+        let first = relative.components().next().expect("a name");
+        let bucket = first.as_os_str().to_string_lossy().to_string();
         *published.entry(bucket).or_default() += 1;
     }
     assert_eq!(published.get("wal").copied(), Some(1), "one WAL segment");
