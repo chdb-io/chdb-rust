@@ -538,8 +538,10 @@ match object.flush() {
 
 ### Backends
 
-A local directory (`file:///path`, `local:/path`, or a bare absolute path) comes
-with `--features durable`, and is for development, tests and single-host use.
+A local directory (`file:///path`, `local:/path`, or a bare absolute path; on
+Windows `file:///C:/path`) comes with `--features durable`, and is for
+development, tests and single-host use. On Windows it needs a file system with
+hard links, such as NTFS.
 
 `--features durable-s3` adds S3-compatible storage — AWS, R2, MinIO — which is
 what lets a different machine recover the object:

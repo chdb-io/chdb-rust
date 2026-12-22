@@ -7,7 +7,7 @@ Use this page to choose an Apache Arrow path in `chdb-rust` 2.2.x. The `arrow` f
 chdb-rust = "2.2"
 ```
 
-The tested native engine is [chdb-core v26.11.2-rc.3](https://github.com/chdb-io/chdb-core/releases/tag/v26.11.2-rc.3), a release candidate. A normal build downloads its matching `libchdb` and header for Linux or macOS on x86_64 or arm64. If you supply `CHDB_LIB_DIR`, also supply the matching `chdb.h` via `CHDB_INCLUDE_DIR` when necessary; the automatic runtime version check applies to a fetched engine, not to a caller-supplied library. Import Arrow types through `chdb_rust::arrow` to use the same Arrow version as the binding.
+The tested native engine is [chdb-core v26.11.2-rc.3](https://github.com/chdb-io/chdb-core/releases/tag/v26.11.2-rc.3), a release candidate. A normal build downloads its matching `libchdb` and header for Linux or macOS on x86_64 or arm64, or for Windows on x86_64. If you supply `CHDB_LIB_DIR`, also supply the matching `chdb.h` via `CHDB_INCLUDE_DIR` when necessary; the automatic runtime version check applies to a fetched engine, not to a caller-supplied library. Import Arrow types through `chdb_rust::arrow` to use the same Arrow version as the binding.
 
 ## Query an in-memory reader, insert a batch, and read typed results
 
