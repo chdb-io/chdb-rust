@@ -4,6 +4,7 @@
 //! persistent database connections with automatic cleanup.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, io};
 
 #[cfg(feature = "arrow")]
@@ -254,7 +255,13 @@ impl<'a> SessionBuilder<'a> {
 
         let dir_already_existed = self.data_path.exists();
         fs::create_dir_all(&self.data_path)?;
-        let probe_path = self.data_path.join(".write_probe");
+        // A name of its own: Windows refuses to open a file that another session,
+        // which probes the same directory, is just removing.
+        static PROBES: AtomicU64 = AtomicU64::new(0);
+        let probe = PROBES.fetch_add(1, Ordering::Relaxed);
+        let probe_path = self
+            .data_path
+            .join(format!(".write_probe-{}-{probe}", std::process::id()));
         if let Err(e) = fs::OpenOptions::new()
             .write(true)
             .create(true)
