@@ -66,9 +66,12 @@ pub fn is_valid_object_key(key: &str) -> bool {
 pub(crate) fn is_plain_windows_name(segment: &str) -> bool {
     let stem = segment.split('.').next().unwrap_or_default();
     let stem = stem.trim_end().to_ascii_uppercase();
-    let port = stem.strip_suffix(|c: char| c.is_ascii_digit());
-    let is_device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(port, Some("COM" | "LPT"));
+    // Windows counts the superscripts as digits too.
+    let port = stem.strip_suffix(|c: char| c.is_ascii_digit() || "¹²³".contains(c));
+    let is_device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(port, Some("COM" | "LPT"));
     !is_device && !segment.contains(':') && !segment.ends_with(['.', ' '])
 }
 
@@ -125,7 +128,18 @@ mod test {
 
     #[test]
     fn a_name_windows_reads_as_another_one_is_told_apart() {
-        for name in ["C:x", "a:1", "a.", "a ", "nul", "CON.txt", "com1.jsonl"] {
+        for name in [
+            "C:x",
+            "a:1",
+            "a.",
+            "a ",
+            "nul",
+            "CON.txt",
+            "com1.jsonl",
+            "COM¹",
+            "lpt³.txt",
+            "conin$",
+        ] {
             assert!(!is_plain_windows_name(name), "{name:?} should be refused");
         }
         for name in ["3-9-acde5678.jsonl", "tenant-123", "com", "con1"] {
