@@ -67,7 +67,7 @@ pub(crate) fn is_plain_windows_name(segment: &str) -> bool {
     let stem = segment.split('.').next().unwrap_or_default();
     let stem = stem.trim_end().to_ascii_uppercase();
     // Windows counts the superscripts as digits too.
-    let port = stem.strip_suffix(|c: char| c.is_ascii_digit() || "¹²³".contains(c));
+    let port = stem.strip_suffix(|c: char| "123456789¹²³".contains(c));
     let is_device = matches!(
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
@@ -142,7 +142,7 @@ mod test {
         ] {
             assert!(!is_plain_windows_name(name), "{name:?} should be refused");
         }
-        for name in ["3-9-acde5678.jsonl", "tenant-123", "com", "con1"] {
+        for name in ["3-9-acde5678.jsonl", "tenant-123", "com", "com0", "con1"] {
             assert!(is_plain_windows_name(name), "{name:?} is a name");
         }
     }
