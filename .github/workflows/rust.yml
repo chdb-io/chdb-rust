@@ -110,8 +110,9 @@ jobs:
       env:
         RUST_BACKTRACE: full
 
-  # A job of its own: Windows has no directory to install the engine into, and
-  # each of its two toolchains links through its own import library.
+  # A job of its own: Windows has no directory to install the engine into, so
+  # build.rs downloads it, and each of its two toolchains links through its own
+  # import library.
   windows:
     needs: engine_pin
     strategy:
@@ -134,20 +135,6 @@ jobs:
       run: |
         rustup toolchain install stable-${{ matrix.target }} --profile minimal --component clippy
         rustup default stable-${{ matrix.target }}
-    # Temporary: libchdb.dll from chdb-io/chdb-core#396, until a chdb-core
-    # release has windows-x86_64-libchdb.tar.gz and the engine pin moves to it.
-    # Without this step build.rs downloads the engine.
-    - name: Download libchdb.dll from chdb-core's CI
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        id=$(gh api "repos/chdb-io/chdb-core/actions/artifacts?name=chdb-windows-x86_64-libchdb&per_page=100" \
-          --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "windows-libchdb")][0].id')
-        gh api "repos/chdb-io/chdb-core/actions/artifacts/$id/zip" > artifact.zip
-        7z x -y artifact.zip && rm artifact.zip
-        mkdir engine
-        tar -xzf windows-x86_64-libchdb.tar.gz -C engine
-        echo "CHDB_LIB_DIR=$(cygpath -w "$PWD/engine")" >> "$GITHUB_ENV"
     # The code for Windows is behind cfg, so the clippy run on Linux does not
     # see it.
     - name: Check clippy
