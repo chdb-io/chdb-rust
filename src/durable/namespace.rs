@@ -201,6 +201,9 @@ impl Namespace {
     /// needs storage neither machine owns, which is an object store. Point a
     /// namespace at one with [`Self::with_backend`].
     ///
+    /// Two ids that differ only in case are one object where the file system
+    /// ignores case, as it does by default on Windows and macOS.
+    ///
     /// # Errors
     ///
     /// Returns [`Category::Backend`] for a relative path or a scheme this build
