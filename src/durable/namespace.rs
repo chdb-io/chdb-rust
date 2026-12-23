@@ -145,7 +145,13 @@ fn s3_location(url: &str) -> Result<(String, String)> {
 ///
 /// A typo in a configuration file fails here rather than at the first open.
 fn local_root(url: &str) -> Result<PathBuf> {
-    let url = url.split('?').next().unwrap_or(url);
+    // canonicalize returns `\\?\C:\dir` on Windows, where `?` starts no query.
+    let start = match url.find(r"\\?\") {
+        Some(verbatim) if cfg!(windows) => verbatim + 4,
+        _ => 0,
+    };
+    let end = url[start..].find('?').map_or(url.len(), |at| start + at);
+    let url = &url[..end];
     let path = url
         .strip_prefix("file://")
         .or_else(|| url.strip_prefix("file:"))
@@ -462,6 +468,12 @@ mod test {
             r"C:\data\x",
         ] {
             assert_eq!(local_root(url)?, Path::new("C:/data/x"), "{url}");
+        }
+        // What canonicalize returns. Its question mark starts no query.
+        for path in [r"\\?\C:\data\x", r"\\?\UNC\server\share\x"] {
+            for url in [path.to_string(), format!("file://{path}?a=b")] {
+                assert_eq!(local_root(&url)?, Path::new(path), "{url}");
+            }
         }
         // Without a drive it depends on the current one.
         assert!(local_root("file:///data/x").is_err());
