@@ -32,7 +32,7 @@ jobs:
   # first failure a question about this repository's macOS support rather than
   # about the engine, which is the opposite of what this is for.
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -83,7 +83,7 @@ jobs:
   propose_bump:
     needs: test
     if: needs.test.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       pull-requests: write
@@ -198,7 +198,7 @@ jobs:
   report:
     needs: [test, propose_bump]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       issues: write
     steps:
