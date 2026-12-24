@@ -1314,12 +1314,9 @@ fn what_this_writer_publishes_is_what_the_frozen_layout_says() {
     let dir = object_dir(tmp.path());
     let mut published: HashMap<String, usize> = HashMap::new();
     for entry in walk(&dir) {
-        let relative = entry
-            .strip_prefix(&dir)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        let bucket = relative.split('/').next().unwrap_or_default().to_string();
+        let relative = entry.strip_prefix(&dir).unwrap();
+        let first = relative.components().next().expect("a name");
+        let bucket = first.as_os_str().to_string_lossy().to_string();
         *published.entry(bucket).or_default() += 1;
     }
     assert_eq!(published.get("wal").copied(), Some(1), "one WAL segment");
@@ -1438,16 +1435,14 @@ fn a_heartbeat_running_through_commits_does_not_disturb_them() {
     let tmp = common::tempdir();
     let applied = Applied::default();
     // A heartbeat every 60ms, so several renewals land inside the loop below
-    // and contend for the same head as the flushes do.
+    // and contend for the same head as the flushes do. The lease itself is long:
+    // how fast a CI machine flushes its disk is not what this is about.
     let (object, _) = Namespace::new(tmp.path().to_str().expect("a UTF-8 root"))
         .expect("a namespace")
         .with_engine(FakeEngine::factory(&applied))
         .with_tuning(Tuning {
-            lease_ttl: std::time::Duration::from_millis(300),
             heartbeat_interval: std::time::Duration::from_millis(60),
-            clock_skew_allowance: std::time::Duration::from_millis(50),
-            commit_deadline: std::time::Duration::from_millis(500),
-            max_commit_attempts: 5,
+            ..Tuning::default()
         })
         .open(
             "tenant",
@@ -1457,6 +1452,8 @@ fn a_heartbeat_running_through_commits_does_not_disturb_them() {
             },
         )
         .expect("a writer");
+    let expiry = || head_json(tmp.path())["lease"]["expires_at"].as_f64();
+    let first_expiry = expiry();
 
     for n in 0..12 {
         object
@@ -1472,7 +1469,8 @@ fn a_heartbeat_running_through_commits_does_not_disturb_them() {
         manifest.seq, 12,
         "the sequence advances once per published reference, and a heartbeat is not one"
     );
-    assert!(!object.is_fenced(), "renewals kept the lease");
+    assert!(expiry() > first_expiry, "the lease was renewed meanwhile");
+    assert!(!object.is_fenced());
     object.close().expect("a clean close");
 }
 

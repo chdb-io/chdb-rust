@@ -4,6 +4,7 @@
 //! persistent database connections with automatic cleanup.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, io};
 
 #[cfg(feature = "arrow")]
@@ -254,7 +255,13 @@ impl<'a> SessionBuilder<'a> {
 
         let dir_already_existed = self.data_path.exists();
         fs::create_dir_all(&self.data_path)?;
-        let probe_path = self.data_path.join(".write_probe");
+        // A name of its own: Windows refuses to open a file that another session,
+        // which probes the same directory, is just removing.
+        static PROBES: AtomicU64 = AtomicU64::new(0);
+        let probe = PROBES.fetch_add(1, Ordering::Relaxed);
+        let probe_path = self
+            .data_path
+            .join(format!(".write_probe-{}-{probe}", std::process::id()));
         if let Err(e) = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -278,6 +285,8 @@ impl<'a> SessionBuilder<'a> {
         // symlink pointed at.
         let canonical = self.data_path.canonicalize()?;
         let canonical = canonical.to_str().ok_or(Error::PathError)?;
+        #[cfg(windows)]
+        let canonical = &without_verbatim_prefix(canonical);
         let path_arg = format!("--path={canonical}");
         let owned: Vec<String> = self.arguments.iter().map(|a| a.to_string()).collect();
         let mut args: Vec<&str> = Vec::with_capacity(1 + owned.len());
@@ -702,6 +711,22 @@ impl Drop for Session {
     }
 }
 
+/// `C:\dir` for the `\\?\C:\dir` that `canonicalize` returns on Windows.
+///
+/// The engine works with paths in forward slashes, and Windows takes a path
+/// with this prefix literally.
+#[cfg(any(windows, test))]
+fn without_verbatim_prefix(path: &str) -> String {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        // A volume without a drive letter has no other spelling.
+        _ => path.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod test {
     use crate::test_utils::tempdir;
@@ -743,5 +768,17 @@ mod test {
         assert_eq!(resp.data_utf8_lossy(), "{\"count\":1}\n");
 
         Ok(())
+    }
+
+    #[test]
+    fn test_a_verbatim_path_reaches_the_engine_in_its_usual_spelling() {
+        for (canonical, usual) in [
+            (r"\\?\C:\data\db", r"C:\data\db"),
+            (r"\\?\UNC\server\share\db", r"\\server\share\db"),
+            (r"C:\data\db", r"C:\data\db"),
+            (r"\\?\Volume{0a1b}\db", r"\\?\Volume{0a1b}\db"),
+        ] {
+            assert_eq!(without_verbatim_prefix(canonical), usual);
+        }
     }
 }

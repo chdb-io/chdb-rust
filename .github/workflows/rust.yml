@@ -13,7 +13,7 @@ jobs:
   # Seconds, and ahead of the build, because a pin that disagrees with itself
   # makes everything after it a test of an engine nobody chose.
   engine_pin:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
     - run: .github/scripts/check-engine-pin.sh
@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
     - uses: actions/checkout@v4
@@ -39,18 +39,18 @@ jobs:
       run: ./update_libchdb.sh --global
     # Once rather than once per platform: neither depends on the target.
     - name: Check formatting
-      if: matrix.os == 'ubuntu-latest'
+      if: matrix.os == 'ubuntu-24.04'
       run: cargo fmt --check
     # Default features only. --all-features enables `static`, which downloads a
     # few hundred megabytes of archive that clippy then does not link; that
     # belongs in the job that links it.
     - name: Check clippy
-      if: matrix.os == 'ubuntu-latest'
+      if: matrix.os == 'ubuntu-24.04'
       run: cargo clippy --all-targets -- --deny warnings
     # docs.rs sets DOCS_RS but does not download or link libchdb. Build from
     # the packaged C header and reject broken API links before publishing.
     - name: Check docs.rs-style documentation
-      if: matrix.os == 'ubuntu-latest'
+      if: matrix.os == 'ubuntu-24.04'
       run: DOCS_RS=1 RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc --no-deps --features arrow
     - name: Build
       run: cargo build --verbose
@@ -78,7 +78,7 @@ jobs:
     # parsing those rest on lives in `durable::namespace`. The real bucket runs
     # locally: `cargo test --features durable-s3 --test durable_s3 -- --ignored`.
     - name: Check the S3 backend
-      if: matrix.os == 'ubuntu-latest'
+      if: matrix.os == 'ubuntu-24.04'
       # Quoted: a plain YAML scalar may not end in a colon.
       run: "cargo test --features durable-s3 --lib -- --test-threads=1 durable::"
       env:
@@ -88,7 +88,7 @@ jobs:
     # unnoticed. Scalar functions, and the guard that refuses calls back into
     # chDB from them, go in and out with the feature.
     - name: Run the tests without default features
-      if: matrix.os == 'ubuntu-latest'
+      if: matrix.os == 'ubuntu-24.04'
       run: cargo test --no-default-features -- --test-threads=1
       env:
         RUST_BACKTRACE: full
@@ -98,7 +98,7 @@ jobs:
     # v26.11.1 is the newest engine without it. Last, because pointing
     # CHDB_LIB_DIR elsewhere rebuilds the crate.
     - name: Check an engine without the scalar function ABI
-      if: matrix.os == 'ubuntu-latest'
+      if: matrix.os == 'ubuntu-24.04'
       run: |
         engine="$RUNNER_TEMP/chdb-core-v26.11.1"
         mkdir -p "$engine"
@@ -109,6 +109,51 @@ jobs:
         cargo test --lib -- --test-threads=1
       env:
         RUST_BACKTRACE: full
+
+  # A job of its own: Windows has no directory to install the engine into, so
+  # build.rs downloads it, and each of its two toolchains links through its own
+  # import library.
+  windows:
+    needs: engine_pin
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, x86_64-pc-windows-gnu]
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RUST_BACKTRACE: full
+    steps:
+    - uses: actions/checkout@v4
+    # The toolchain for the target, not --target: with that, Cargo does not put
+    # libchdb.dll on PATH for the doc tests.
+    - name: Install Rust
+      run: |
+        rustup toolchain install stable-${{ matrix.target }} --profile minimal --component clippy
+        rustup default stable-${{ matrix.target }}
+    # The code for Windows is behind cfg, so the clippy run on Linux does not
+    # see it.
+    - name: Check clippy
+      run: cargo clippy --all-targets --features durable-s3 -- --deny warnings
+    - name: Run tests
+      run: cargo test -- --test-threads=1
+    - name: Run the durable tests
+      run: cargo test --features durable -- --test-threads=1
+    - name: Check the S3 backend
+      run: "cargo test --features durable-s3 --lib -- --test-threads=1 durable::"
+    # Cargo puts libchdb.dll on PATH for what it runs itself. This is how a
+    # program is shipped.
+    - name: Run a program with libchdb.dll next to it
+      run: |
+        cargo build --example 01_stateless_queries
+        mkdir app
+        cp target/debug/examples/01_stateless_queries.exe app/
+        cp "$(find target -name libchdb.dll -print -quit)" app/
+        app/01_stateless_queries.exe
 
   # Static linking, built and run rather than merely compiled. Until this job
   # existed the only step that enabled the feature was a `clippy --all-features`
@@ -142,7 +187,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
           - os: ubuntu-24.04-arm
           - os: macos-latest
             test_min_macos: "12.0"
@@ -162,7 +207,7 @@ jobs:
     # its disk, and the runner service dies with it - "the runner has received a
     # shutdown signal", exit 143, at the same point in the next step every time.
     - name: Check clippy with every feature
-      if: matrix.os == 'ubuntu-latest'
+      if: matrix.os == 'ubuntu-24.04'
       run: cargo clippy --all-targets --all-features -- --deny warnings
 
     # --tests, because without it cargo also links the eight examples, and the

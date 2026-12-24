@@ -394,7 +394,15 @@ fn auto_cleanup_does_not_follow_a_symlink() {
     std::fs::write(target.join("keep-me"), b"x").expect("marker");
 
     let link = real.path().join("link");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_dir(&target, &link) {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        assert_eq!(e.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD), "{e}");
+        println!("not run: a symlink needs administrator rights or Developer Mode");
+        return;
+    }
 
     let session = SessionBuilder::new()
         .with_data_path(&link)

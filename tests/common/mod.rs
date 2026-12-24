@@ -25,6 +25,7 @@ pub fn tempdir() -> tempdir::TempDir {
 /// fork/exec path calls `dup2` directly, and that symbol the archive does not
 /// define.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut command = Command::new(program);
 
     // SAFETY: the closure allocates nothing, takes no locks and only returns

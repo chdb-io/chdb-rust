@@ -129,16 +129,20 @@ fn cases() -> Vec<Case> {
         // Signal handlers are re-installed at the start of every query, not
         // once at engine start, so the preference can be set at any time —
         // but only if disabling also resets what is already installed.
+        // On Windows the engine installs none, and there is no sigaction to
+        // ask, so what is left to see is that the calls are harmless.
         Case {
             name: "signal_handlers_before_connect",
             expect: "ok\n",
             run: signal_handlers_before_connect,
         },
+        #[cfg(unix)]
         Case {
             name: "disabling_after_connect_takes_effect",
             expect: "ok\n",
             run: disabling_after_connect_takes_effect,
         },
+        #[cfg(unix)]
         Case {
             name: "reset_signal_handlers_restores_default",
             expect: "ok\n",
@@ -532,6 +536,7 @@ fn host_backtrace_and_panic() {
 
 /// The deadly-signal disposition for `sig`, read via `sigaction` with a null
 /// `act` — a query, not a change.
+#[cfg(unix)]
 fn signal_disposition(sig: libc::c_int) -> libc::sighandler_t {
     let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
     // Wraps sigaction(2). A null `act` with a non-null `oldact` only reads
@@ -550,6 +555,7 @@ fn signal_disposition(sig: libc::c_int) -> libc::sighandler_t {
 /// start), so disabling them has to both reset what chDB already installed
 /// and stick for the queries that follow. The second disposition check after
 /// another query is the one that would catch a disable that did not stick.
+#[cfg(unix)]
 fn disabling_after_connect_takes_effect() {
     let conn = Connection::open_in_memory().expect("open");
     // A trivial query so the engine installs its deadly-signal handlers.
@@ -579,6 +585,7 @@ fn disabling_after_connect_takes_effect() {
 /// This crate's `Connection` queries go through `chdb_query_n`, which does not
 /// call `setupCommonDeadlySignalHandlers` — that happens once at connect — so
 /// a later query on the same connection must not put the handlers back.
+#[cfg(unix)]
 fn reset_signal_handlers_restores_default() {
     let conn = Connection::open_in_memory().expect("open");
     let _ = scalar_row_on(&conn, "SELECT 1");

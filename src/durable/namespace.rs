@@ -18,6 +18,8 @@ use super::backend::Backend;
 use super::backends::LocalBackend;
 use super::engine::EngineFactory;
 use super::errors::{err, Category, Result};
+#[cfg(windows)]
+use super::keys::is_plain_windows_name;
 use super::keys::validate_object_id;
 use super::object::{open_object, DurableObject, OpenOptions, Tuning};
 use super::ChdbEngine;
@@ -143,7 +145,13 @@ fn s3_location(url: &str) -> Result<(String, String)> {
 ///
 /// A typo in a configuration file fails here rather than at the first open.
 fn local_root(url: &str) -> Result<PathBuf> {
-    let url = url.split('?').next().unwrap_or(url);
+    // canonicalize returns `\\?\C:\dir` on Windows, where `?` starts no query.
+    let start = match url.find(r"\\?\") {
+        Some(verbatim) if cfg!(windows) => verbatim + 4,
+        _ => 0,
+    };
+    let end = url[start..].find('?').map_or(url.len(), |at| start + at);
+    let url = &url[..end];
     let path = url
         .strip_prefix("file://")
         .or_else(|| url.strip_prefix("file:"))
@@ -160,6 +168,12 @@ fn local_root(url: &str) -> Result<PathBuf> {
             ),
         ));
     }
+    // file:///C:/dir: the slash belongs to the URL and not to the path.
+    #[cfg(windows)]
+    let path = match path.strip_prefix('/') {
+        Some(drive) if drive.as_bytes().get(1) == Some(&b':') => drive,
+        _ => path,
+    };
     let path = Path::new(path);
     if !path.is_absolute() {
         return Err(err(
@@ -181,10 +195,14 @@ impl Namespace {
     /// ```
     ///
     /// `file:///abs/path`, `local:/abs/path` and a bare `/abs/path` all name a
-    /// directory holding one subdirectory per object. That backend is for
+    /// directory holding one subdirectory per object; on Windows it is
+    /// `file:///C:/path`, `local:/C:/path` and `C:\path`. That backend is for
     /// development, tests and single-host use: recovery on another machine
     /// needs storage neither machine owns, which is an object store. Point a
     /// namespace at one with [`Self::with_backend`].
+    ///
+    /// Two ids that differ only in case are one object where the file system
+    /// ignores case, as it does by default on Windows and macOS.
     ///
     /// # Errors
     ///
@@ -196,6 +214,14 @@ impl Namespace {
         }
         let root = local_root(url)?;
         Ok(Self::with_backend(Box::new(move |id| {
+            // Path::join drops the root for an id such as `C:x`.
+            #[cfg(windows)]
+            if !is_plain_windows_name(id) {
+                return Err(err(
+                    Category::Backend,
+                    format!("durable: object id {id:?} is not a directory name on Windows"),
+                ));
+            }
             Ok(Arc::new(LocalBackend::new(root.join(id))?))
         }))
         .named(url))
@@ -433,6 +459,31 @@ impl Namespace {
 mod test {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn a_local_url_names_a_directory_on_a_drive() -> Result<()> {
+        for url in [
+            "file:///C:/data/x",
+            "file://C:/data/x",
+            "local:/C:/data/x",
+            "local:C:/data/x",
+            "C:/data/x",
+            r"C:\data\x",
+        ] {
+            assert_eq!(local_root(url)?, Path::new("C:/data/x"), "{url}");
+        }
+        // What canonicalize returns. Its question mark starts no query.
+        for path in [r"\\?\C:\data\x", r"\\?\UNC\server\share\x"] {
+            for url in [path.to_string(), format!("file://{path}?a=b")] {
+                assert_eq!(local_root(&url)?, Path::new(path), "{url}");
+            }
+        }
+        // Without a drive it depends on the current one.
+        assert!(local_root("file:///data/x").is_err());
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn a_local_url_names_a_directory_in_three_spellings() -> Result<()> {
         assert_eq!(local_root("file:///var/lib/x")?, Path::new("/var/lib/x"));
@@ -539,8 +590,14 @@ mod test {
 
     #[test]
     fn an_object_id_cannot_address_another_objects_prefix() {
-        let namespace = Namespace::new("/tmp/chdb-durable-test").expect("a local namespace");
-        for id in ["", "..", "a/b"] {
+        let (root, ids) = if cfg!(windows) {
+            let ids = vec!["", "..", "a/b", "C:x", "a:b", "a."];
+            ("C:/chdb-durable-test", ids)
+        } else {
+            ("/tmp/chdb-durable-test", vec!["", "..", "a/b"])
+        };
+        let namespace = Namespace::new(root).expect("a local namespace");
+        for id in ids {
             let error = namespace
                 .open(id, OpenOptions::default())
                 .expect_err("an id that is not one segment");

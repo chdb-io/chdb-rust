@@ -72,9 +72,10 @@ fn bundled_runtime_objects_export_nothing() {
         "the build script did not record which artifact it linked"
     );
 
-    if artifact.extension().is_none_or(|kind| kind != "a") {
+    // libchdb.dll.a is the import library of a DLL.
+    if cfg!(windows) || artifact.extension().is_none_or(|kind| kind != "a") {
         println!(
-            "not applicable: {} is not an archive. A dynamic library gates its \
+            "not applicable: {} is not a static library. A dynamic library gates its \
              exports at its own link step, so there is nothing here to check.",
             artifact.display()
         );

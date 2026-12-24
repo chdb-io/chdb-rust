@@ -131,9 +131,12 @@ impl Credentials {
     fn from_shared_file() -> Option<Self> {
         let path = match std::env::var("AWS_SHARED_CREDENTIALS_FILE") {
             Ok(path) if !path.is_empty() => std::path::PathBuf::from(path),
-            _ => std::path::PathBuf::from(std::env::var("HOME").ok()?)
-                .join(".aws")
-                .join("credentials"),
+            _ => {
+                let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                std::path::PathBuf::from(std::env::var(home).ok()?)
+                    .join(".aws")
+                    .join("credentials")
+            }
         };
         let body = std::fs::read_to_string(path).ok()?;
         let wanted = std::env::var("AWS_PROFILE").unwrap_or_else(|_| "default".to_string());

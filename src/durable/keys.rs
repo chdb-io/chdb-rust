@@ -56,6 +56,25 @@ pub fn is_valid_object_key(key: &str) -> bool {
         .all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
+/// Does Windows take this path segment as the name it spells?
+///
+/// Not when it holds a colon, which makes it a drive or a stream of another
+/// file, not when it ends in a dot or a space, which Windows drops, and not when
+/// it is a device such as `NUL` or `com1.jsonl`. The local backend asks; an
+/// object store has no such rule.
+#[cfg(any(windows, test))]
+pub(crate) fn is_plain_windows_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    // Windows counts the superscripts as digits too.
+    let port = stem.strip_suffix(|c: char| "123456789¹²³".contains(c));
+    let is_device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(port, Some("COM" | "LPT"));
+    !is_device && !segment.contains(':') && !segment.ends_with(['.', ' '])
+}
+
 /// An object id must be a single path segment, so it cannot climb out of its
 /// namespace or contain another id's prefix.
 pub(crate) fn validate_object_id(id: &str) -> Result<()> {
@@ -105,6 +124,27 @@ mod test {
         }
         assert!(is_valid_object_key("head.json"));
         assert!(is_valid_object_key("wal/3-9-acde5678.jsonl"));
+    }
+
+    #[test]
+    fn a_name_windows_reads_as_another_one_is_told_apart() {
+        for name in [
+            "C:x",
+            "a:1",
+            "a.",
+            "a ",
+            "nul",
+            "CON.txt",
+            "com1.jsonl",
+            "COM¹",
+            "lpt³.txt",
+            "conin$",
+        ] {
+            assert!(!is_plain_windows_name(name), "{name:?} should be refused");
+        }
+        for name in ["3-9-acde5678.jsonl", "tenant-123", "com", "com0", "con1"] {
+            assert!(is_plain_windows_name(name), "{name:?} is a name");
+        }
     }
 
     #[test]

@@ -13,6 +13,9 @@ use crate::registry;
 
 /// Choose whether chDB installs process-wide signal handlers.
 ///
+/// It installs none on Windows, where this and [`reset_signal_handlers`] do
+/// nothing.
+///
 /// May be called at any time, not just before the first connection. Passing
 /// `false` sets a process-wide disable flag *and* immediately resets any
 /// handlers already installed (chDB's own `chdb_set_signal_handlers_enabled`

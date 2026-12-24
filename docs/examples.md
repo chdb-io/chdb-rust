@@ -28,7 +28,7 @@ First, add `chdb-rust` to your `Cargo.toml`:
 chdb-rust = "2.2"
 ```
 
-By default, the build downloads the matching `chdb-core v26.11.2-rc.3` library and header. See the main README if you prefer to provide a matching `libchdb` yourself.
+By default, the build downloads the matching `chdb-core v26.12.1-rc.1` library and header. See the main README if you prefer to provide a matching `libchdb` yourself.
 
 ## Stateless Queries
 
@@ -538,8 +538,10 @@ match object.flush() {
 
 ### Backends
 
-A local directory (`file:///path`, `local:/path`, or a bare absolute path) comes
-with `--features durable`, and is for development, tests and single-host use.
+A local directory (`file:///path`, `local:/path`, or a bare absolute path; on
+Windows `file:///C:/path`) comes with `--features durable`, and is for
+development, tests and single-host use. On Windows it needs a file system with
+hard links, such as NTFS.
 
 `--features durable-s3` adds S3-compatible storage — AWS, R2, MinIO — which is
 what lets a different machine recover the object:

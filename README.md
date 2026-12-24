@@ -52,6 +52,7 @@ The library will automatically download the required `libchdb` binary during the
 
 - **Linux**: x86_64, aarch64
 - **macOS**: x86_64, arm64 (Apple Silicon)
+- **Windows**: x86_64, see [Windows](#windows)
 
 ## Building
 
@@ -81,6 +82,8 @@ If you prefer to install `libchdb` manually instead of automatic download:
 ./update_libchdb.sh --local
 ```
 
+On Windows run the script in Git Bash; `--global` is not available there.
+
 ### Building Against an Existing libchdb
 
 Two environment variables point the build at an engine this crate did not
@@ -93,7 +96,9 @@ download — a local `chdb-core` build, a system package, a vendored copy:
 
 Which file is looked for follows the linkage: `libchdb.a` with
 `--features static`, otherwise `libchdb.so` (which is the name `chdb-core` uses
-on macOS too) or `libchdb.dylib`.
+on macOS too) or `libchdb.dylib`. On Windows it is the import library,
+`chdb.lib` for `x86_64-pc-windows-msvc` and `libchdb.dll.a` for
+`x86_64-pc-windows-gnu`, with `libchdb.dll` next to it.
 
 The two are separate because a `chdb-core` build tree does not keep them
 together — `build_static_lib.sh` leaves `libchdb.a` at the repository root while
@@ -118,6 +123,7 @@ A downloaded engine is kept outside `target/`, keyed by release tag and platform
 | --- | --- |
 | macOS | `~/Library/Caches/chdb-rust/<tag>/<asset>/` |
 | Linux | `${XDG_CACHE_HOME:-~/.cache}/chdb-rust/<tag>/<asset>/` |
+| Windows | `%LOCALAPPDATA%\chdb-rust\<tag>\<asset>\` |
 
 `CHDB_ENGINE_CACHE_DIR` moves it, and deleting the directory clears it. Nothing
 is ever evicted — an entry is only added under a key it does not already have —
@@ -159,7 +165,8 @@ dyld[19233]: Library not loaded: @rpath/libchdb.so
 On Linux the same situation reads `error while loading shared libraries:
 libchdb.so: cannot open shared object file`.
 
-Three ways out, all of which work on both platforms:
+Three ways out, all of which work on both platforms ([Windows](#windows) has its
+own rules):
 
 1. Install the library where the loader already looks:
    `./update_libchdb.sh --global` puts it in `/usr/local/lib`, which is on the
@@ -193,6 +200,27 @@ Measured on the artifact above: 490 MB down to 361 MB, 26% for one line. The
 engine's own debug information is already gone before it reaches you — chdb-core
 strips the archive when it builds it — so what is left is the symbol table of
 the final link, which is why only the final link can drop it.
+
+## Windows
+
+The targets are `x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`; there is no
+engine for ARM64. Programs need Windows 10 1607, Windows Server 2016 or later, and
+a CPU with AVX2.
+
+- **Building** needs LLVM for bindgen: `winget install LLVM.LLVM`, or set
+  `LIBCLANG_PATH` to the directory of `libclang.dll`.
+- **Running** needs `libchdb.dll` next to the `.exe` or on `PATH`. `cargo run` and
+  `cargo test` take care of that, except for doc tests with an explicit
+  `--target`; copy the file from the [engine cache](#where-the-engine-is-cached)
+  when you ship a program. Without it the program ends with
+  `STATUS_DLL_NOT_FOUND` (`0xc0000135`).
+- **`--features static`** is refused, and with it `--all-features`: `chdb-core`
+  has no static library for Windows.
+- **Paths in SQL** take forward slashes, `file('C:/data/x.parquet')`, because a
+  backslash starts an escape sequence in a string.
+- **Deeply nested queries** can fail with `Stack size too large`: they are parsed
+  on the calling thread, and MSVC gives the main thread 1 MiB. Run them on a
+  thread with a larger stack, or link with `-C link-arg=/STACK:8388608`.
 
 ## Sessions
 

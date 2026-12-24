@@ -3,6 +3,8 @@ Cargo.lock
 *.tar.gz
 *.so
 *.a
+*.dll
+*.lib
 chdb.h
 chdb.hpp
 var
