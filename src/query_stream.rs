@@ -207,6 +207,9 @@ impl<'a> QueryStream<'a> {
     /// exhausted. Each returned chunk is an independent [`QueryResult`] that is freed
     /// when dropped.
     ///
+    /// The last chunk can have data but no rows: what the format writes for a query
+    /// without rows, such as the names of the columns, or the totals and extremes.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -253,7 +256,10 @@ impl<'a> QueryStream<'a> {
             return Err(e);
         }
 
-        if chunk.rows_read() == 0 {
+        // Only a chunk without rows and without data is the end. The one before it
+        // can have data alone: the names of the columns of a query without rows,
+        // or the totals and extremes.
+        if chunk.rows_read() == 0 && chunk.data_ref().is_empty() {
             drop(chunk);
             self.finished = true;
             return Ok(None);
@@ -434,6 +440,48 @@ mod tests {
 
         let chunks: Vec<_> = stream.collect::<Result<Vec<_>>>()?;
         assert!(!chunks.is_empty());
+        Ok(())
+    }
+
+    /// Everything a stream returns, and the number of rows in its last chunk.
+    fn read_stream(sql: &str, format: OutputFormat) -> Result<(String, u64)> {
+        let mut conn = Connection::open_in_memory()?;
+        let mut stream = conn.query_stream(sql, format)?;
+        let (mut text, mut rows) = (String::new(), 0);
+        while let Some(chunk) = stream.next_chunk()? {
+            text.push_str(&chunk.data_utf8_lossy());
+            rows = chunk.rows_read();
+        }
+        assert!(
+            stream.next_chunk()?.is_none(),
+            "the end has to stay the end"
+        );
+        Ok((text, rows))
+    }
+
+    #[test]
+    fn test_query_stream_without_rows_keeps_the_header() -> Result<()> {
+        let sql = "SELECT number AS n, toString(number) AS s FROM numbers(0)";
+        let (text, _) = read_stream(sql, OutputFormat::CSVWithNamesAndTypes)?;
+        assert_eq!(text, "\"n\",\"s\"\n\"UInt64\",\"String\"\n");
+
+        // This format writes nothing without rows, so there is no chunk at all.
+        let mut conn = Connection::open_in_memory()?;
+        let mut stream = conn.query_stream(sql, OutputFormat::JSONEachRow)?;
+        assert!(stream.next_chunk()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_query_stream_keeps_the_totals() -> Result<()> {
+        let (text, rows) = read_stream(
+            "SELECT number % 2 AS k, sum(number) AS s FROM numbers(10) GROUP BY k WITH TOTALS ORDER BY k",
+            OutputFormat::JSONCompact,
+        )?;
+        let compact: String = text.split_whitespace().collect();
+        assert!(compact.contains("[0,20],[1,25]"), "{text}");
+        assert!(compact.contains("\"totals\":[0,45]"), "{text}");
+        assert_eq!(rows, 0, "the totals come after the rows");
         Ok(())
     }
 
