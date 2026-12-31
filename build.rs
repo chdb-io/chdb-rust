@@ -568,20 +568,22 @@ fn download_and_unpack(
     let url = format!("https://github.com/chdb-io/chdb-core/releases/download/{tag}/{asset}");
 
     println!("cargo:warning=Downloading libchdb from: {url}");
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(600))
-        .build()?;
-
-    let mut response = client.get(&url).send()?;
-
-    if !response.status().is_success() {
+    // Streamed to disk via ureq (reqwest 0.11 dropped: it dragged the
+    // h2 0.3 / rustls-pemfile advisory chain into consumers' lockfiles
+    // for a build-time download). ureq's read_to_vec caps body size,
+    // so stream instead.
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(std::time::Duration::from_secs(600)))
+            .build(),
+    );
+    let mut response = agent.get(&url).call()?;
+    if response.status() != 200 {
         return Err(format!("Download failed with status: {}", response.status()).into());
     }
-
     let temp_archive = dest.join("libchdb.tar.gz");
     let mut archive_file = fs::File::create(&temp_archive)?;
-    response.copy_to(&mut archive_file)?;
+    std::io::copy(&mut response.body_mut().as_reader(), &mut archive_file)?;
     drop(archive_file);
 
     println!("cargo:warning=Unpacking libchdb...");
