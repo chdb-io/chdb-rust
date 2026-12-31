@@ -39,7 +39,7 @@ durable-s3 = ["durable", "dep:ureq", "dep:hmac"]
 
 [build-dependencies]
 bindgen = "0.70.1"
-reqwest = { version = "0.11", features = ["blocking"] }
+ureq = "3"
 flate2 = "1.0"
 tar = "0.4"
 
